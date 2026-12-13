@@ -1,4 +1,5 @@
-"""``python -m sglang.launch_server`` with the in-process model_hook shim (see tests/sglang_vision_e2e.py)."""
+"""``python -m sglang.launch_server`` with the Spyre attention-backend choices and the in-process model_hook
+shim (see tests/sglang_vision_e2e.py)."""
 import os
 import sys
 
@@ -22,6 +23,11 @@ def _allow_spyre_gemma4_backends():
 
 
 if __name__ == "__main__":
+    # sglang parses --attention-backend against its built-in choices before the platform
+    # activates (same fix as finish/perf's sglang_spyre_backend/launch_server.py).
+    from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES, add_attention_backend_choices
+
+    add_attention_backend_choices([b for b in ("spyre_paged", "spyre_embedding") if b not in ATTENTION_BACKEND_CHOICES])
     _allow_spyre_gemma4_backends()
     from sglang.launch_server import run_server
     from sglang.srt.plugins import load_plugins

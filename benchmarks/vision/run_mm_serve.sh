@@ -30,6 +30,7 @@ $wrap bash -c "
   SP=\$!
   for i in \$(seq 720); do curl -sf http://127.0.0.1:$PORT/health >/dev/null && break; kill -0 \$SP 2>/dev/null || break; sleep 5; done
   echo health after \$((i*5))s; date
+  curl -sf http://127.0.0.1:$PORT/health >/dev/null || { echo SERVER_NOT_HEALTHY; tail -20 $OUT/server.log; kill -9 -- -\$SP 2>/dev/null; exit 5; }
   $SI/.venv/bin/vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:$PORT \
     --model $M --tokenizer $M --dataset-name random-mm --seed 0 --ignore-eos \
     --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 99,100 --max-concurrency 4 --num-prompts $NP \
