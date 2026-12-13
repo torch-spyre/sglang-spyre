@@ -11,15 +11,14 @@
 #   truncate_prompt_tokens=-1    -> --allow-auto-truncate (the client asks the server to truncate to L)
 #   /rerank (vllm-rerank)        -> /v1/rerank
 # Card safety on multi-tenant pods: pin with SPYRE_DEVICES (default 0), AIU_WORLD_SIZE=1, an own
-# SPYRE_COMMS_SESSION_DIR, the card's flock, and the sysfs PCI enable count before/after.
+# spyre-comms session name (SPYRE_COMMS_SESSION_DIR is a single path component), the card's flock, and the sysfs PCI enable count before/after.
 set -u
 tag=$1; model=$2; mlen=$3; cmdfile=$4; shift 4
 CARD=${SPYRE_DEVICES:-0}; BDF=${CARD_BDF:-0000:9d:00.0}; PORT=${PORT:-31890}
 OUT=${OUT:-$PWD/res-sgl}; mkdir -p "$OUT"
-export SPYRE_DEVICES=$CARD AIU_WORLD_SIZE=1 SPYRE_COMMS_SESSION_DIR=${SPYRE_COMMS_SESSION_DIR:-/tmp/sgl-embed-comms-$CARD}
+export SPYRE_DEVICES=$CARD AIU_WORLD_SIZE=1 SPYRE_COMMS_SESSION_DIR=${SPYRE_COMMS_SESSION_DIR:-ibm.spyrecomms.$(id -u).sglang-embed-card$CARD}
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 unset SPYRE_KERNEL_CACHE
-mkdir -p "$SPYRE_COMMS_SESSION_DIR"
 exec 9>/tmp/spyre-card$CARD.lock
 flock -w 7200 9 || { echo "card lock timeout"; exit 3; }
 for i in $(seq 1 60); do [ "$(cat /sys/bus/pci/devices/$BDF/enable)" = 0 ] && break; sleep 2; done
