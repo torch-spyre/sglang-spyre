@@ -27,8 +27,6 @@ else
 fi
 # pf2 cannot be recreated (unpullable image): refuse to load a model when host RAM is short (PLAN.md 2026-12-13).
 AVAIL=$(free -g | awk '/^Mem:/{print $7}'); [ "${AVAIL:-0}" -lt ${MIN_FREE_GB:-120} ] && { echo "REFUSED: only ${AVAIL} GB available"; exit 4; }
-LOCKS=$(for c in ${CARDS//,/ }; do echo /tmp/spyre-card$c.lock; done | sort)
-wrap=""; for l in $LOCKS; do wrap="$wrap flock -w ${LOCK_WAIT:-14400} $l"; done
-echo "run_xpress: LEG=$LEG TAG=$TAG CARDS=$CARDS TP=$TP CMD=$CMD"
-$wrap bash -c "cd $SRC && $SRC/tests/pinguard.sh $CARDS timeout ${TMO:-14400} $CMD > $OUT/$TAG.log 2>&1; echo rc=\$?"
+# tests/pinguard.sh takes the cards' flocks all-or-nothing, pins the job and watches it.
+bash -c "cd $SRC && $SRC/tests/pinguard.sh $CARDS timeout ${TMO:-14400} $CMD > $OUT/$TAG.log 2>&1; echo rc=\$?"
 grep -h SUMMARY $OUT/$TAG.log | tail -1

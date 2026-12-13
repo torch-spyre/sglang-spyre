@@ -5,6 +5,23 @@
 # before and 1 once the run holds a device; cmd's tree holds at most one device fd per card, and any /dev/vfio/<group> fd it holds belongs to those cards
 # (card index = sorted PCIDEVICE_IBM_COM_AIU_PF address, as torch-spyre maps SPYRE_DEVICES). A violation SIGKILLs cmd.
 CARDS=$1; shift
+# Card flocks ALL-OR-NOTHING (RULES.md 2026-12-13): try every lock with flock -n in ascending order; on any miss release
+# all, sleep 2-5 min and retry (never hold one lock while waiting for another). The fds stay open for cmd's lifetime.
+LOCK_DEADLINE=$(( $(date +%s) + ${LOCK_WAIT:-14400} ))
+SORTED=$(echo $CARDS | tr ',' '\n' | sort -n)
+while :; do
+  got=""; miss=""
+  for c in $SORTED; do
+    eval "exec {fd_$c}>/tmp/spyre-card$c.lock"
+    if flock -n $(eval echo \$fd_$c); then got="$got $c"; else miss=$c; break; fi
+  done
+  [ -z "$miss" ] && break
+  for c in $SORTED; do eval "[ -n \"\${fd_$c:-}\" ] && exec {fd_$c}>&-"; unset fd_$c; done
+  [ $(date +%s) -ge $LOCK_DEADLINE ] && { echo "PINGUARD lock timeout (card $miss busy)"; exit 3; }
+  echo "PINGUARD card $miss busy (had:$got), released all; retry in a few min ($(date +%T))"
+  sleep $(( 120 + RANDOM % 180 ))
+done
+echo "PINGUARD locks held: $CARDS ($(date +%T))"
 export SPYRE_DEVICES=$CARDS
 # Subset-card job recipe (finish/vision 8c31796, upstream parallel.py job_env): AIU_WORLD_SIZE = the card count and a
 # spyre-comms session dir of its own.
