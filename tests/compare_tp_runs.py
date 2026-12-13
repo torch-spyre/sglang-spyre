@@ -3,13 +3,17 @@
 
     python tests/compare_tp_runs.py sg-tp1.json sg-tp2.json sg-tp4.json
 
-The first file is the reference. Every case must give the same answer letter; texts are compared too
-and a divergence is reported with its character position (fp16 near-ties between the TP layouts'
-reduction orders can flip a late token). Exit 1 when an answer letter differs.
+The first file is the reference. With BENCH_LOGPROBS=1 records (output_ids + top2), a token divergence passes
+only as a near-tie (see NEAR_TIE_NATS); otherwise answers must match and texts are compared by character.
+Exit 1 on a real divergence.
 """
 
 import json
 import sys
+
+# The campaign's near-tie rule: a divergence is fp16 noise when the reference's top-1 - top-2 gap is
+# <= 0.125 nats (4 fp16 ULP of a logit) and the candidate picked the reference's 2nd choice.
+NEAR_TIE_NATS = 0.125
 
 
 def _cases(path):
@@ -40,6 +44,19 @@ def main(paths):
             if c is None:
                 print(f"{path}: {key} missing")
                 bad += 1
+                continue
+            ia, ib = r.get("output_ids"), c.get("output_ids")
+            if ia and ib and r.get("top2"):
+                k = next((j for j in range(min(len(ia), len(ib))) if ia[j] != ib[j]), None)
+                if k is None:
+                    print(f"{path}: {key} identical ids ({len(ia)})")
+                    continue
+                top = r["top2"][k] or []
+                gap = top[0][0] - top[1][0] if len(top) > 1 else float("inf")
+                tie = gap <= NEAR_TIE_NATS and len(top) > 1 and top[1][1] == ib[k]
+                bad += not tie
+                print(f"{path}: {key} diverges at token {k}/{len(ia)}: ref gap {gap:.4f} nats, "
+                      f"cand = ref 2nd choice {len(top) > 1 and top[1][1] == ib[k]} -> {'near-tie' if tie else 'REAL'}")
                 continue
             a, b = _text(r), _text(c)
             if a == b:
