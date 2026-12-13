@@ -214,16 +214,18 @@ def place_row_gathered(src: torch.Tensor, fn, name: str) -> torch.Tensor:
         )
         return fn(src)
 
-    return convert(
-        src,
-        device=probe.device,
-        dtype=probe.dtype,
-        device_layout=SpyreTensorLayout(
-            device_size=[num_rows, row_width // elems_per_stick, elems_per_stick],
-            stride_map=[row_width, elems_per_stick, 1],
-            device_dtype=get_device_dtype(probe.dtype),
-        ),
+    layout = dict(
+        device_size=[num_rows, row_width // elems_per_stick, elems_per_stick],
+        stride_map=[row_width, elems_per_stick, 1],
+        device_dtype=get_device_dtype(probe.dtype),
     )
+    try:
+        device_layout = SpyreTensorLayout(**layout)
+    except TypeError:
+        # Newer torch-spyre (>= the 10d8413e that spyre-inference 3dfe784 pins) also takes the
+        # valid extent per device-dim group, as spyre-inference's place_row_gathered passes it.
+        device_layout = SpyreTensorLayout(**layout, valid_elements={(0,): num_rows, (1, 2): row_width})
+    return convert(src, device=probe.device, dtype=probe.dtype, device_layout=device_layout)
 
 
 # Registered on import: ``convert`` is reached from attention metadata and model

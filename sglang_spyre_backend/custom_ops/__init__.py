@@ -151,11 +151,28 @@ def _install_post_load_hook() -> None:
             from sglang_spyre_backend.hf_adapters_transformers import install
 
             install()
+        from sglang_spyre_backend import encoder as _encoder
+
+        if not adapter_mode:
+            # SGLang serves XLM-R; RoBERTa checkpoints share its module tree (spyre-inference roberta.py).
+            _encoder.register_roberta_aliases()
         result = _orig_load_model(self, *args, **kwargs)
         if adapter_mode:
             if not getattr(self.model, "_hf_adapters", False):
                 raise RuntimeError("HF-adapters Transformers wrapper was not selected")
             self.model.prepare_hf_adapters(self)
+            return result
+        if _encoder.is_spyre_encoder(self.model):
+            import os as _os
+
+            import torch
+
+            # BERT-family pooling models: the encoder body runs on Spyre (encoder.py);
+            # SGLANG_SPYRE_HOST_BODY=1 runs the same plan on the host (card-free proof).
+            on_host = _os.environ.get("SGLANG_SPYRE_HOST_BODY") == "1"
+            _encoder.prepare_encoder(
+                self.model, self, torch.device("cpu") if on_host else torch.device("spyre")
+            )
             return result
         # Trigger max-on-Spyre when EITHER:
         #   (a) the user passed device="spyre" to the engine, OR

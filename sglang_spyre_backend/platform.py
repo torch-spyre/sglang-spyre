@@ -81,6 +81,12 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         if getattr(server_args, "dtype", "auto") == "auto":
             server_args.dtype = "float16"
 
+        # BERT-family pooling models (encoder.py): whole prompts, no KV cache.
+        if getattr(server_args, "is_embedding", False):
+            from sglang_spyre_backend.encoder import apply_encoder_server_defaults
+
+            apply_encoder_server_defaults(server_args)
+
         # The synchronized paged backend is the production-comparable path.
         if getattr(server_args, "attention_backend", None) is None:
             server_args.attention_backend = "spyre_paged"
@@ -101,7 +107,15 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         # decode step past a request's last token. vLLM's spyre-inference engine
         # steps synchronously too.
         if hasattr(server_args, "disable_overlap_schedule"):
-            server_args.disable_overlap_schedule = True
+            # Exception: the BERT-family encoder can defer its pooled-row copy one step
+            # (encoder.py, SGLANG_SPYRE_ENCODER_OVERLAP=1), so the overlap scheduler's host
+            # work runs while the card computes the next step.
+            import os
+
+            encoder_overlap = getattr(server_args, "is_embedding", False) and (
+                os.environ.get("SGLANG_SPYRE_ENCODER_OVERLAP") == "1"
+            )
+            server_args.disable_overlap_schedule = not encoder_overlap
 
         # The first request traces and compiles every decoder block; raise the
         # watchdog so that warmup does not count as a hung forward.
