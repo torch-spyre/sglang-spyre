@@ -1,9 +1,5 @@
 #!/bin/bash
 # SGLang parity leg: sglang serve (Spyre backend) + the SAME vllm bench serve client as the vLLM leg.
-# The vLLM leg is spyre-inference's own `make perf-tests BENCH_TYPES=serve BENCH_CONFIGS_DIR=<dir with
-# serve-tests.yaml from this directory>` (serve_granite33-8b_tp4_cics). Both legs replay one trace
-# (SPYRE_CICS_DATASET, or make_cics_like_trace.py's stand-in) at concurrency 4 with identical client flags.
-# logprob_probe.py (PROBE=1) checks greedy outputs against the vLLM server's (run-vllm-probe.sh) with a near-tie rule.
 # usage: run-sgl.sh <tag>   env: SGLVENV SRC CLIENT_PY OUT NUM (100) WARM (1: warm-up pass + /flush_cache)
 #        RADIX (1) BTEMP ("" = recipe default; 0 = greedy+save-detailed) EXTRA_SERVER, PORT (30000)
 set +u; source /etc/bashrc >/dev/null 2>&1
@@ -29,10 +25,12 @@ SCMD="$SGLVENV/bin/python -m sglang_spyre_backend.launch_server --model-path $MO
  --device cpu $RFLAG \
  --host 127.0.0.1 --port $PORT --log-level info --skip-server-warmup --max-total-tokens ${MAXTOK:-131072} $EXTRA_SERVER"
 echo "$SCMD" > $TAG-server.cmd
+# Official runs: QUIET_PF3 asks the vision stream (pf, same node) to start no compile/card jobs; <= 30 min.
+QF=/home/galbloch/sgl-tp/QUIET_PF3
 t0=$(date +%s)
 setsid $SCMD > $TAG-server.log 2>&1 < /dev/null &
 SPID=$!
-cleanup() { kill -TERM -$SPID 2>/dev/null; sleep 5; kill -9 -$SPID 2>/dev/null; pkill -9 -f "sglang::" 2>/dev/null; }
+cleanup() { [ "${QUIET:-0}" = 1 ] && rm -f $QF; kill -TERM -$SPID 2>/dev/null; sleep 5; kill -9 -$SPID 2>/dev/null; pkill -9 -f "sglang::" 2>/dev/null; }
 trap cleanup EXIT
 # memory guard: pods have no memory limit, so a runaway host allocation OOMs the node (pf, 2026-12-13)
 ( while kill -0 $SPID 2>/dev/null; do a=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
@@ -53,13 +51,18 @@ if [ "$WARM" = 1 ]; then
   $BENCH --num-prompts $NUM --result-filename $TAG-warm.json > $TAG-warm.log 2>&1
   tail -30 $TAG-warm.log | grep -E "Successful|Failed|Output token throughput"
   curl -s -X POST http://127.0.0.1:$PORT/flush_cache; echo " flushed"
+  # spyre-inference #1915 freezes the GC heap after warmup; SGLang's own post-warmup freeze is skipped with
+  # --skip-server-warmup, so freeze here (scheduler + tokenizer processes).
+  [ "${FREEZE_GC:-1}" = 1 ] && { curl -s -X POST http://127.0.0.1:$PORT/freeze_gc; echo " gc frozen"; }
   sleep 5
 fi
 echo "$BENCH --num-prompts $NUM --result-filename $TAG.json" > $TAG-bench.cmd
+[ "${QUIET:-0}" = 1 ] && { touch $QF; echo "QUIET_PF3 on $(date +%T) load $(cat /proc/loadavg)"; sleep 90; echo "load $(cat /proc/loadavg)"; }
 echo "== measured pass $(date +%T)"
 mark=$(wc -l < $TAG-server.log)
 $BENCH --num-prompts $NUM --result-filename $TAG.json > $TAG-bench.log 2>&1
 echo "bench rc=$?"
+[ "${QUIET:-0}" = 1 ] && { rm -f $QF; echo "QUIET_PF3 off $(date +%T)"; }
 tail -n +$mark $TAG-server.log > $TAG-server-measured.log
 sed -n '/Serving Benchmark Result/,$p' $TAG-bench.log
 python3 - $TAG-server-measured.log <<'PY'
