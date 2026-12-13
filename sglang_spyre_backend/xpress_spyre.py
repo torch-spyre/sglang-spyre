@@ -443,6 +443,7 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
         t1 = time.perf_counter()
         W, B = self.batch, self.block
         host = self.logits_fn(hidden).to(torch.float32)  # [W * B, V]
+        t2 = time.perf_counter()
         host_base = host.view(W, B, -1)[:, 1:, : self.cfg.vocab]
         draft = host_base.argmax(-1)
         self.last = dict(base_draft=draft)
@@ -451,6 +452,7 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
         else:
             cache = self._hidden_cache(hidden, *self._w_cache)
             base_c, candidates = host_base.topk(self.xpress_topc, dim=-1)
+            t3 = time.perf_counter()
             # BMM padding cannot split flattened candidate embedding rows.
             padding = -self.xpress_topc % 64
             candidate_ids = F.pad(candidates, (0, padding))
@@ -461,12 +463,21 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
             anchor_ids = torch.tensor([int(a) for a in anchors], dtype=torch.int64)
             # The anchor is its own predecessor, as in upstream's XPressSpeculator.
             previous = torch.cat((anchor_ids[:, None], anchor_ids[:, None], draft[:, :-1]), dim=1)
+            t4 = time.perf_counter()
             embeddings, feedback, readout = self._prepare_feedback(candidate_ids, self._convert(previous), *self._w_feedback)
             indices = None
             for _ in range(self.xpress_num_passes):
                 logits = self._refine_feedback(base, feedback, cache, readout, *self._w_refine)
                 indices, feedback = self._select_feedback(logits, embeddings, self._feedback_order, feedback)
+            t5 = time.perf_counter()
             indices = indices.to("cpu").long() if self.device.type != "spyre" else _host(indices).long()
+            det = getattr(self, "timing_detail", None)
+            if det is not None or self.timing is not None:
+                # per phase (ms): the block forward, base logits + D2H, host argmax/top-C, cache + uploads,
+                # the refine passes (enqueue), the final D2H (waits for the passes)
+                d = dict(xp_block=1e3 * (t1 - t0), xp_logits=1e3 * (t2 - t1), xp_topc=1e3 * (t3 - t2),
+                         xp_prep=1e3 * (t4 - t3), xp_refine=1e3 * (t5 - t4), xp_readback=1e3 * (time.perf_counter() - t5))
+                self.xp_detail = d
             tokens = candidates.gather(-1, indices.unsqueeze(-1)).squeeze(-1)
         if self.timing is not None:
             self.timing.append((1e3 * (t1 - t0), 1e3 * (time.perf_counter() - t1), 0.0))
