@@ -488,6 +488,19 @@ def pooling_config(model_path: str, revision=None):
     return mode, normalize
 
 
+def _resolved(args, name: str, default):
+    """``name`` as SGLang resolved it (its runtime-context config), else the server_args field."""
+    try:
+        from sglang.srt.runtime_context import get_schedule
+
+        value = getattr(get_schedule(), name)
+        if value is not None:
+            return value
+    except Exception:  # noqa: BLE001 (not a schedule field / no runtime context)
+        pass
+    return getattr(args, name, default)
+
+
 class SpyreEncoder:
     """The encoder body on Spyre, its step planner and the pooling tail."""
 
@@ -522,8 +535,8 @@ class SpyreEncoder:
         if isinstance(rows, int):
             # cap_max_model_len_for_position_offset: never index past the position table.
             self.max_model_len = min(self.max_model_len, rows - self.position_offset)
-        seqs = int(getattr(args, "max_running_requests", None) or pooling_default_max_num_seqs(self.max_model_len))
-        tokens = int(getattr(args, "max_prefill_tokens", None) or POOLING_FAST_BODY_ROWS)
+        seqs = int(_resolved(args, "max_running_requests", None) or pooling_default_max_num_seqs(self.max_model_len))
+        tokens = int(_resolved(args, "max_prefill_tokens", None) or POOLING_FAST_BODY_ROWS)
         self.max_num_seqs = seqs
         self.tables = encoder_shape_tables(self.max_model_len, tokens, seqs)
         logger.info(
@@ -573,7 +586,9 @@ class SpyreEncoder:
         self.stats = {"steps": 0, "rect_steps": 0, "split_steps": 0}
         # SGLANG_SPYRE_ENCODER_OVERLAP=1 (platform leaves SGLang's overlap scheduler on): the
         # pooled rows of step N are fetched while step N+1 runs (see forward / flush).
-        self.overlap = not bool(getattr(args, "disable_overlap_schedule", True))
+        # The resolved setting (runtime_context), not the raw server_args field: SGLang records
+        # platform defaults as resolutions, so the field can still hold the user's value.
+        self.overlap = not bool(_resolved(args, "disable_overlap_schedule", True))
         self._pending = None
         if self.overlap:
             install_overlap_result()
