@@ -296,9 +296,11 @@ class DeviceLMHead:
         self._col_bias = None
         self.stats = {"device_rows": 0, "uploaded_rows": 0}
         self._orig_get_logits = logits_processor._get_logits
-        self._orig_greedy = logits_processor._get_greedy_tokens
+        # SGLang 0.5.23's LogitsProcessor has no _get_greedy_tokens (greedy sampling reads _get_logits).
+        self._orig_greedy = getattr(logits_processor, "_get_greedy_tokens", None)
         logits_processor._get_logits = self.get_logits
-        logits_processor._get_greedy_tokens = self.get_greedy_tokens
+        if self._orig_greedy is not None:
+            logits_processor._get_greedy_tokens = self.get_greedy_tokens
 
     # -- body hooks: the device output and the host tensor the body returned for it ----------------------
     def _hook_body(self) -> None:
