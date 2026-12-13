@@ -62,7 +62,7 @@ def row_outermost_layout(shape: Sequence[int], dtype: torch.dtype):
     None when the last dim is not a whole number of sticks, where a padded tiling
     would not describe the tensor (32-element head sizes on some encoders).
     """
-    from torch_spyre._C import SpyreTensorLayout, get_device_dtype, get_elem_in_stick
+    from torch_spyre._C import get_device_dtype, get_elem_in_stick
 
     eps = get_elem_in_stick(dtype)
     *lead, width = shape
@@ -73,9 +73,11 @@ def row_outermost_layout(shape: Sequence[int], dtype: torch.dtype):
     for d in reversed(dims[1:]):
         strides.append(strides[-1] * d)
     strides.reverse()
-    return SpyreTensorLayout(
-        device_size=dims, stride_map=strides, device_dtype=get_device_dtype(dtype)
-    )
+    valid_elements = {(i,): d for i, d in enumerate(lead)}
+    valid_elements[(len(lead), len(lead) + 1)] = width
+    from sglang_spyre_backend.ops.layout import device_layout as make_layout
+
+    return make_layout(dims, strides, get_device_dtype(dtype), valid_elements)
 
 
 def _convert_op_func(
@@ -194,7 +196,9 @@ def register():
 def place_row_gathered(src: torch.Tensor, fn, name: str) -> torch.Tensor:
     """Move a 2D gather source to device with its rows outermost."""
     # TODO(tdoublep): can this be moved upstream?
-    from torch_spyre._C import SpyreTensorLayout, get_device_dtype, get_elem_in_stick
+    from torch_spyre._C import get_device_dtype, get_elem_in_stick
+
+    from sglang_spyre_backend.ops.layout import device_layout as make_layout
 
     # fn cannot carry a device_layout, so probe it on one row to learn the destination.
     probe = fn(src[:1])
@@ -214,18 +218,17 @@ def place_row_gathered(src: torch.Tensor, fn, name: str) -> torch.Tensor:
         )
         return fn(src)
 
-    layout = dict(
-        device_size=[num_rows, row_width // elems_per_stick, elems_per_stick],
-        stride_map=[row_width, elems_per_stick, 1],
-        device_dtype=get_device_dtype(probe.dtype),
+    return convert(
+        src,
+        device=probe.device,
+        dtype=probe.dtype,
+        device_layout=make_layout(
+            [num_rows, row_width // elems_per_stick, elems_per_stick],
+            [row_width, elems_per_stick, 1],
+            get_device_dtype(probe.dtype),
+            {(0,): num_rows, (1, 2): row_width},
+        ),
     )
-    try:
-        device_layout = SpyreTensorLayout(**layout)
-    except TypeError:
-        # Newer torch-spyre (>= the 10d8413e that spyre-inference 3dfe784 pins) also takes the
-        # valid extent per device-dim group, as spyre-inference's place_row_gathered passes it.
-        device_layout = SpyreTensorLayout(**layout, valid_elements={(0,): num_rows, (1, 2): row_width})
-    return convert(src, device=probe.device, dtype=probe.dtype, device_layout=device_layout)
 
 
 # Registered on import: ``convert`` is reached from attention metadata and model
