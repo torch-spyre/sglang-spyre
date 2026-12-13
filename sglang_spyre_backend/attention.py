@@ -543,6 +543,10 @@ def build_seq_batch(
         # The KV length the verify input lays out (SpecInput.attn_kv_lens_cpu): EAGLE / NGRAM carry the committed
         # length (+ n here); DFLASH's batches already carry prefix + block in seq_lens_cpu.
         kv_lens = getattr(forward_batch.spec_info, "attn_kv_lens_cpu", None)
+        if kv_lens is None and type(forward_batch.spec_info).__name__ == "DFlashVerifyInput":
+            # SGLang 0.5.23 dropped eagle.9's DFlashVerifyInput.attn_kv_lens_cpu; its batches still carry
+            # seq_lens_cpu = prefix + verify block (dflash_worker_v2), so the KV length is seq_lens_cpu itself.
+            kv_lens = lambda s: s  # noqa: E731
         kv_lens = kv_lens(seq_lens) if kv_lens is not None and forward_batch.seq_lens_cpu is not None else None
         committed = seq_lens if kv_lens is None else (kv_lens.to(torch.int32) - n)
         tree_masks = verify_tree_masks(forward_batch.spec_info, [int(x) for x in committed], n)

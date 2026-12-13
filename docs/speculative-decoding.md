@@ -1,0 +1,97 @@
+# Speculative decoding on Spyre
+
+Three speculative-decoding paths run on Spyre through SGLang's own speculative-decoding flags. All three are
+greedy and lossless: the target verifies every drafted token, and the served output is the spec-free greedy output.
+
+| path | target | draft | flags | launcher | test (card-free) |
+|---|---|---|---|---|---|
+| DFlash/XPress (spyre-inference port) | Qwen/Qwen3-8B, TP 1 or 4 | UIUC-SSAIL/Qwen3-8B-XPress-b16 | `--speculative-algorithm DFLASH --speculative-draft-model-path <XPress> --speculative-num-draft-tokens 16` | `tests/run_xpress.sh` | `tests/test_xpress_spyre.py`, `tests/test_xpress_worker_e2e.py` |
+| DFlash2 (+ STF tree verify) | Qwen/Qwen3.8-27B, TP 4 | z-lab/Qwen3.8-27B-DFlash2 | `--speculative-algorithm DFLASH --speculative-num-draft-tokens 16`, tree/GDN flags in the launcher | `tests/run_dflash_tp4.sh` | `tests/test_dflash_worker_e2e.py` |
+| EAGLE-4 harness | Qwen/Qwen3.8-27B, TP 4 | EAGLE-Corp/Qwen3.8-27B-EAGLE4 | `--speculative-algorithm EAGLE_HARNESS` (eagle-harness 0.1.5 plugin, eagle-venv) | `tests/run_eagle4_tp4.sh` | `tests/test_eagle_harness_e2e.py` |
+
+Measured results (each re-measured once on the finish/spec tree, pod pf2) are in the table at the end.
+
+## DFlash/XPress: Qwen3-8B (port of spyre-inference's XPress recipe)
+
+spyre-inference's recipe (`docs/user_guide/speculative_decoding.md`) serves Qwen3-8B @b968826 with the XPress draft
+UIUC-SSAIL/Qwen3-8B-XPress-b16 @f098ab5: `num_speculative_tokens 15`, `xpress_topc 128`, fp16, prefix caching off.
+In SGLang terms:
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-8B --revision b968826d9c46dd6066d109eabc6255188de91218 \
+  --device cpu --attention-backend spyre_paged --dtype float16 --context-length 512 --disable-radix-cache \
+  --disable-cuda-graph --disable-overlap-schedule --tp-size 1 \
+  --speculative-algorithm DFLASH --speculative-draft-model-path UIUC-SSAIL/Qwen3-8B-XPress-b16 \
+  --speculative-draft-model-revision f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5 --speculative-num-draft-tokens 16
+```
+
+with `SPYRE_DEVICE_LM_HEAD=1` (the draft's base logits come from the target's LM head on the card, as upstream's
+`compute_device_logits`). `--speculative-num-draft-tokens 16` is the verify block: the anchor plus spyre-inference's
+15 speculative tokens. `xpress_topc` has no SGLang flag: `SPYRE_XPRESS_TOPC` (default 128, the recipe's) sets it;
+the checkpoint sets the pass count (6). The checks of spyre-inference's `validate_dflash_config` /
+`validate_dflash_weights` run when the worker loads the draft.
+
+What runs where (`sglang_spyre_backend/xpress_spyre.py`, `dflash_worker.py`):
+
+- Target verify, greedy accept and commit: SGLang's own `DFlashWorkerV2` (unchanged), on the Spyre paged attention
+  backend (TARGET_VERIFY over the 16-row block).
+- Draft backbone (fc over the 5 target taps, hidden_norm, context K/V with k_norm + RoPE, non-causal block attention,
+  final norm): on the card, one compiled graph per draft layer, a dense per-layer draft K/V cache written inside the
+  layer graphs (sglang-spyre's DFlash backbone; the math is vLLM's `DFlashQwen3Model`).
+- XPress refiner: spyre-inference's `xpress_head.py` step helpers verbatim (`project_hidden_cache`,
+  `prepare_feedback`, `refine_feedback`, `select_feedback`), each compiled and self-tested on the card; the
+  vocabulary argmax and the top-128 shortlist on the host after one D2H of the base logits, as upstream's
+  `propose_block`.
+
+Every card run goes through `tests/pinguard.sh` (pins SPYRE_DEVICES, AIU_WORLD_SIZE = card count, its own
+spyre-comms session dir; refuses unless the locked cards' sysfs `enable` reads 0). Run the bench (both stacks, same 13 cases: spyre-inference's 4 XPress quality prompts + HumanEval 0-4 + SPEED-Bench
+first turns that fit in 512 tokens; greedy, 128 new tokens, ignore EOS, bs 1):
+
+```bash
+tests/run_xpress.sh sgl xpress-tp1 1                     # sglang-spyre, DFLASH + XPress, TP 1 on card 1
+NOSPEC=1 LOGPROBS=1 tests/run_xpress.sh sgl nospec-tp1 1   # the spec-free reference with top-2 logprobs
+tests/run_xpress.sh si si-xpress-tp1 1                     # spyre-inference (vllm.LLM, the recipe verbatim)
+NOSPEC=1 tests/run_xpress.sh si si-nospec-tp1 1
+python tests/xpress_compare.py results/nospec-tp1.json results/xpress-tp1.json   # token-exact + near-tie report
+```
+
+## DFlash2 / STF: Qwen3.8-27B TP 4
+
+`tests/run_dflash_tp4.sh` (SPYRE_DFLASH worker with sglang-spyre's DFlash2 drafter, the device-adaptive tree verify
+and the GDN delta form). The best known lossless config is the STF planner pick Q01: split3 tree16 + TP_MLP drafter +
+fp8 drafter (mlp, fc): `TREE=16 DELTA=1 FOLD=1 SPYRE_GDN_TREE_DELTA_SPLIT3=1 SPYRE_GDN_DROP_STALE_DEFERRED=1
+SPYRE_DFLASH_TP_MLP=1 SPYRE_DFLASH_FP8=1 SPYRE_DFLASH_FP8_PARTS=mlp,fc BENCH=realistic`.
+
+## EAGLE-4 harness: Qwen3.8-27B TP 4
+
+`tests/run_eagle4_tp4.sh` (eagle-venv: the eagle-hq SGLang fork with the eagle-harness plugin; the Spyre forms of its
+kernels are in `sglang_spyre_backend/eagle_harness_port.py`).
+
+## Results (finish/spec, pod pf2, 2026-12-13)
+
+Qwen3-8B, 13 cases, 128 tokens, greedy, bs 1, decode tok/s = (N-1)/(t(N) - t(1)), every case warmed first.
+spyre-inference = 3dfe784 (the newest commit that runs on the pods' RPMs), its recipe verbatim.
+
+| stack | TP | spec | decode tok/s | accept len (tok/round) | token-exact vs own spec-free |
+|---|---|---|---|---|---|
+| spyre-inference | 1 | none | 7.69 | - | - |
+| spyre-inference | 1 | XPress (dflash, 15, topc 128) | 27.66 | 3.95 | 5/13 |
+| sglang-spyre | 1 | none | 6.80 | - | - |
+| sglang-spyre | 1 | DFLASH + XPress | 24.94 (3.67x) | 4.13 | 8/13 |
+
+Losslessness: the sglang-spyre output is token-exact on the CPU (tests/test_xpress_worker_e2e.py, own drafts and an
+oracle with accepts 0..15). On the card every divergence is an fp16 near-tie between the 16-row verify and the 1-row
+decode (spec-free with top-2 logprobs; spec-free itself is deterministic, 13/13 identical across runs): three 1-ULP gaps
+(0.0625 nats) where the spec output is spec-free's 2nd choice, two exact ties. spyre-inference documents the same
+limitation for its block verification.
+
+Per round (TP 1): 215 ms, of which the XPress draft (backbone + 6 refine passes + host top-128) is 49 ms.
+
+TP 4 (Qwen3-8B dense, DFLASH + XPress, pf2 2026-12-13): NOT supported yet. The first card run hung inside the
+target's TP 4 warmup, before any draft graph ran, and ended in DMA/compute hardware errors (RAS 0x9b01); per the
+card safety protocol that form is not re-run until the target's dense TP 4 path is debugged on its own.
+
+The DFlash2/STF and EAGLE-4 launchers (`tests/run_dflash_tp4.sh`, `tests/run_eagle4_tp4.sh`) take all four cards: run
+them as `tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh` (with the flags above), never unpinned on a shared pod.
+Their best known results (STF Q01 15.51 tok/s, EAGLE-4 it02-rcanon 10.65 tok/s, Qwen3.8-27B TP 4 bs 1) were measured
+on the pre-integration trees on pod pf; the re-measure on finish/spec is pending a pf2 card health check.

@@ -649,9 +649,12 @@ class SpyreDFlash2Drafter:
             return put(w.t())
 
         H = cfg.hidden
-        sel = weights["selector"]
-        self.pred_table, self.succ_table = sel["pred"].float(), sel["succ"].float()  # host: looked up by id
-        self.sel_proj = kn(sel["proj"])  # [H, r] on the device, in the head graph
+        sel = weights.get("selector")  # None: a selector-free DFlash backbone (xpress_spyre's XPress drafter)
+        if sel is not None:
+            self.pred_table, self.succ_table = sel["pred"].float(), sel["succ"].float()  # host: looked up by id
+            self.sel_proj = kn(sel["proj"])  # [H, r] on the device, in the head graph
+        else:
+            self.pred_table = self.succ_table = self.sel_proj = None
         if cfg.conv_taps:
             G = H // cfg.conv_group
             self.expand = put(torch.repeat_interleave(torch.eye(G), cfg.conv_group, dim=1))  # [G, H] 0/1

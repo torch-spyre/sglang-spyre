@@ -44,7 +44,8 @@ ENV = "SPYRE_DFLASH"
 
 
 def enabled() -> bool:
-    return os.environ.get(ENV, "0") == "1"
+    # On by default: sglang's own DFlash draft runner has no Spyre form, so DFLASH on Spyre is this worker.
+    return os.environ.get(ENV, "1") == "1"
 
 
 def install() -> None:
@@ -52,6 +53,7 @@ def install() -> None:
     if not enabled():
         return
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
 
     if getattr(SpeculativeAlgorithm.create_worker, "_spyre_dflash", False):
         return
@@ -123,6 +125,20 @@ def spyre_dflash_worker_cls():
         def __init__(self, server_args, gpu_id, nccl_port, target_worker):
             BaseSpecWorker.__init__(self)
             from sglang_spyre_backend import dflash_spyre as ds
+            from sglang_spyre_backend.eagle_harness_port import install_host_spec_ops
+
+            install_host_spec_ops()  # torch forms of the spec-v2 decode prep's Triton helpers (no Triton driver)
+            if os.environ.get("SPYRE_EAGLE_ROUND_LOG"):  # the round log's target-verify time
+                fwd = target_worker.forward_batch_generation
+
+                def timed(*a, _fwd=fwd, **k):
+                    t = time.perf_counter()
+                    out = _fwd(*a, **k)
+                    if k.get("is_verify"):
+                        self._verify_ms = 1e3 * (time.perf_counter() - t)
+                    return out
+
+                target_worker.forward_batch_generation = timed
 
             self.server_args = server_args
             self.gpu_id = gpu_id
@@ -145,11 +161,37 @@ def spyre_dflash_worker_cls():
             up.check_simulate_acc_token_mode()
             if get_parallel().attn_dp_enabled:
                 raise NotImplementedError("Spyre DFLASH: dp attention is not supported")
-            self.draft_owns_attention = False
+            self.draft_owns_attention = False  # sglang eagle.9
+            # SGLang 0.5.23: the draft placement; tp_group None = no draft group override (draft_tp_context no-op)
+            try:
+                from sglang.srt.configs.draft_parallel import DraftParallelLayout
+
+                self.draft_parallel_layout = DraftParallelLayout(tp_group=None,
+                                                                 attn_tp_size=get_parallel().attn_tp_size)
+            except ImportError:  # eagle.9
+                self.draft_parallel_layout = None
             self._target_tp_rank = get_parallel().tp_rank
 
             path = _resolve_snapshot(get_spec().speculative_draft_model_path)
-            self.dflash_cfg, weights = ds.load_checkpoint(path)
+            with open(os.path.join(path, "config.json")) as fh:
+                draft_hf = json.load(fh)
+            from sglang_spyre_backend import xpress_spyre as xs
+
+            # XPress (UIUC-SSAIL/*-XPress-b16): the DFlash backbone + XPress refiner (xpress_spyre, the
+            # spyre-inference port); a DFlash2 checkpoint keeps dflash_spyre's selector drafter.
+            self.xpress = xs.is_xpress(draft_hf)
+            self._xpress_head_sd = None
+            if self.xpress:
+                tm = target_worker.model_runner.model_config
+                topc = os.environ.get(xs.TOPC_ENV)
+                self._xpress_info = xs.validate(
+                    draft_hf, target_hidden=int(tm.hidden_size), target_vocab=int(tm.vocab_size),
+                    target_layers=int(tm.num_hidden_layers),
+                    num_draft_tokens=int(get_spec().speculative_num_draft_tokens or draft_hf.get("block_size")),
+                    topc=None if topc in (None, "") else int(topc))
+                self._xpress_hf, self.dflash_cfg, weights, self._xpress_head_sd = xs.load_checkpoint(path)
+            else:
+                self.dflash_cfg, weights = ds.load_checkpoint(path)
             self.block_size = int(get_spec().speculative_num_draft_tokens or self.dflash_cfg.block)
             # SPYRE_DFLASH_TREE=N (E2): verify an N-node device-adaptive tree (stf_dflash_tree) instead of the
             # block chain; --speculative-num-draft-tokens must be N (the verify width the scheduler allocates).
@@ -233,8 +275,10 @@ def spyre_dflash_worker_cls():
             self._commit_lens_bufs, self._bonus_id_bufs, self._out_tokens_bufs, self._new_seq_lens_bufs = [], [], [], []
             self._target_logits_processor = None  # full verify logits; argmax on the host
             if get_parallel().tp_rank == 0:
-                logger.info("Spyre DFLASH: %s, block %d, taps %s, drafter replicated on every rank",
-                            os.path.basename(path.rstrip("/")), self.block_size, self.dflash_cfg.target_layer_ids)
+                logger.info("Spyre DFLASH: %s, block %d, taps %s, drafter replicated on every rank%s",
+                            os.path.basename(path.rstrip("/")), self.block_size, self.dflash_cfg.target_layer_ids,
+                            f", XPress topc {self._xpress_info['topc']} passes {self._xpress_info['passes']}"
+                            if self.xpress else "")
 
         # -- sglang worker plumbing without a draft runner --------------------------------------------------
 
@@ -367,11 +411,17 @@ def spyre_dflash_worker_cls():
                 f, c, l = self._drafter.timing[-1]
                 rec.update(draft_forward_ms=round(f, 3), draft_candidates_ms=round(c, 3), draft_lattice_ms=round(l, 3))
                 last = getattr(self._drafter, "last", None)
-                if last is not None and os.environ.get("SPYRE_DFLASH_CAND_MD5", "1") == "1":
+                if last is not None and "ids" in last and os.environ.get("SPYRE_DFLASH_CAND_MD5", "1") == "1":  # DFlash2 lattice
                     import hashlib
 
                     rec["draft_ids_md5"] = hashlib.md5(last["ids"].to(torch.int64).numpy().tobytes()).hexdigest()[:12]
                     rec["draft_scores_md5"] = hashlib.md5(last["scores"].float().numpy().tobytes()).hexdigest()[:12]
+                xp = getattr(self._drafter, "xp_detail", None)
+                if xp:
+                    rec.update({k: round(v, 3) for k, v in xp.items()})
+                vt = getattr(self, "_verify_ms", None)
+                if vt is not None:
+                    rec["target_verify_ms"] = round(vt, 3)
                 if self._drafter.timing_detail:
                     rec.update({f"draft_{k}": round(v, 3) for k, v in self._drafter.timing_detail.items()})
                 self._drafter.timing.clear()
@@ -684,6 +734,10 @@ def spyre_dflash_worker_cls():
             dtype = torch.float16 if on_card else torch.float32
             if os.environ.get("SPYRE_DFLASH_DTYPE"):
                 dtype = getattr(torch, os.environ["SPYRE_DFLASH_DTYPE"])
+            if self.xpress:
+                self._drafter = self._build_xpress_drafter(lm, weight, on_card, card, dtype, rank, world)
+                self._weights = None
+                return
             self._drafter = ds.SpyreDFlash2Drafter(
                 cfg, self._weights, embed=None, lm_head=None if on_card else weight.detach().to(dtype),
                 head_t=head_t, device=card if on_card else "cpu", dtype=dtype, compile=on_card,
@@ -697,6 +751,47 @@ def spyre_dflash_worker_cls():
             logger.info("Spyre DFLASH drafter: %s %s, vocab shard [%d, +%d), rank %d/%d, res_scale %g, tp_mlp %s",
                         self._drafter.device, dtype, start, valid, rank, world, self._drafter.res_scale,
                         mlp_shard is not None)
+
+        def _build_xpress_drafter(self, lm, host_weight, on_card, card, dtype, rank, world):
+            """The XPress drafter: base logits from the TARGET's head (spyre-inference ``compute_device_logits``):
+            on the card ``DeviceLMHead``'s compiled head graph (its TP all-gather inside) and one D2H; on the
+            host the host head shard (gathered over the TP group)."""
+            from sglang_spyre_backend import xpress_spyre as xs
+
+            vocab = int(self.dflash_cfg.vocab)
+            if on_card:
+                from sglang_spyre_backend.custom_ops.utils import convert
+                from sglang_spyre_backend.custom_ops.weight_placement import ungather_logits
+
+                lp = self.target_worker.model_runner.model.logits_processor
+                dev_head = getattr(lp, "_spyre_device_head", None)
+                if dev_head is None:
+                    raise NotImplementedError("Spyre XPress on the card needs the device LM head (DeviceLMHead)")
+
+                def logits_fn(x):
+                    out = dev_head._logits_fn(x, lm.padded_weight_t, dev_head.coord, dev_head.world, *dev_head._fp8_scale())
+                    return ungather_logits(convert(out, device="cpu"), dev_head.world, int(x.shape[0]),
+                                           dev_head.shard)[:, :vocab].float()
+            else:
+                if world > 1:
+                    raise NotImplementedError("Spyre XPress host head: TP 1 only (the card path gathers the shards)")
+                w = host_weight.float()
+
+                def logits_fn(x):
+                    return (x.float() @ w.t())[:, :vocab]
+
+            info = self._xpress_info
+            head = xs.XPressHead.from_checkpoint(self._xpress_hf, self._xpress_head_sd, topc=info["topc"],
+                                                 dtype=dtype)
+            self._xpress_head_sd = None
+            drafter = xs.SpyreXPressDrafter(
+                self.dflash_cfg, self._weights, head=head, passes=info["passes"], logits_fn=logits_fn,
+                device=card if on_card else "cpu", dtype=dtype, compile=on_card, block=self.dflash_cfg.block,
+                timing=bool(os.environ.get("SPYRE_EAGLE_ROUND_LOG")),
+            )
+            logger.info("Spyre XPress drafter: %s %s, topc %d, passes %d, rank %d/%d", drafter.device, dtype,
+                        info["topc"], info["passes"], rank, world)
+            return drafter
 
         def _load_host_embed(self):
             """The target's full token table on the host (fp32), read from its checkpoint once: the drafter's block

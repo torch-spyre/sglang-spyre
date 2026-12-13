@@ -440,7 +440,10 @@ def load_plugins() -> None:
     import sglang_spyre_backend.register  # noqa: F401  (init_backend imports it in a scheduler)
     from sglang_spyre_backend import custom_ops, eagle_harness_port, qwen3_5
 
-    assert eagle_harness_port._INSTALLED, "the eagle-harness plugin did not register (hook_problems?)"
+    import importlib.util
+
+    if importlib.util.find_spec("eagle_harness") is not None:  # eagle-venv; stock SGLang (sgl-venv) has no plugin
+        assert eagle_harness_port._INSTALLED, "the eagle-harness plugin did not register (hook_problems?)"
     qwen3_5.install()
     custom_ops._install_post_load_hook()
     _PLUGINS[0] = True
@@ -506,7 +509,10 @@ def generate(scheduler, prompt: List[int], max_new_tokens: int, rid: str = "r0",
             scheduler.process_batch_result(batch, result)
         scheduler.last_batch = batch
         if r.finished():
-            return list(r.output_ids)
+            # SGLang 0.5.23 keeps a spec round's over-accepted tail in output_ids and caps the emitted output at
+            # finished_len (Req.update_finish_state); return what a client receives.
+            out, cap = list(r.output_ids), getattr(r, "finished_len", None)
+            return out[:cap] if cap is not None else out
     raise RuntimeError(f"request {rid} did not finish in {max_steps} steps: {len(r.output_ids)} tokens")
 
 
