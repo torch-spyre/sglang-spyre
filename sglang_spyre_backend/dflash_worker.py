@@ -400,7 +400,7 @@ def spyre_dflash_worker_cls():
                 f, c, l = self._drafter.timing[-1]
                 rec.update(draft_forward_ms=round(f, 3), draft_candidates_ms=round(c, 3), draft_lattice_ms=round(l, 3))
                 last = getattr(self._drafter, "last", None)
-                if last is not None and os.environ.get("SPYRE_DFLASH_CAND_MD5", "1") == "1":
+                if last is not None and "ids" in last and os.environ.get("SPYRE_DFLASH_CAND_MD5", "1") == "1":  # DFlash2 lattice
                     import hashlib
 
                     rec["draft_ids_md5"] = hashlib.md5(last["ids"].to(torch.int64).numpy().tobytes()).hexdigest()[:12]

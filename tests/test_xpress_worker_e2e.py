@@ -20,6 +20,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["SPYRE_DFLASH"] = "1"
 os.environ["SPYRE_XPRESS_TOPC"] = "16"  # a real shortlist at the tiny vocabulary (128)
+import tempfile as _tf  # noqa: E402
+
+# The serving bench's per-round log path (dflash_worker._log_round with drafter timing) runs too.
+os.environ["SPYRE_EAGLE_ROUND_LOG"] = os.path.join(_tf.mkdtemp(prefix="xpress-rounds-"), "rounds.jsonl")
 import eagle_harness_cpu as cpu  # noqa: E402  (sglang first, card guard)
 
 import math  # noqa: E402
