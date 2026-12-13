@@ -20,6 +20,11 @@ try:
 except ImportError:
     pass
 os.environ.setdefault("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}-{cpus[-1]}")
-import pytest  # noqa: E402
 
-sys.exit(pytest.main(sys.argv[1:]))
+# Guarded: multiprocessing's spawn start method re-imports this script as __mp_main__ in every child (test_tp,
+# the forest split workers); unguarded, pytest.main re-ran the suite inside each child. The patches above still
+# apply in the children.
+if __name__ == "__main__":
+    import pytest  # noqa: E402
+
+    sys.exit(pytest.main(sys.argv[1:]))

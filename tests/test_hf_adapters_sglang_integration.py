@@ -401,6 +401,8 @@ def test_attention_recording_and_serving_share_inference_context(cpu_adapters):
 
     impl = Impl()
     backend = SpyreAttentionBackend.__new__(SpyreAttentionBackend)
+    # HF-adapters mode: there _forward_impl normalizes to inference mode (native models keep the caller's mode).
+    backend._adapter_mode = True
     backend.device = torch.device("cpu")
     backend.model_dtype = torch.float32
     backend._impl_of = lambda layer: impl

@@ -448,7 +448,11 @@ class SpyreAttentionBackend(AttentionBackend):
         return self._forward_impl(q, k, v, layer, save_kv_cache)
 
     def _forward_impl(self, q, k, v, layer, save_kv_cache: bool) -> torch.Tensor:
-        if self._adapter_mode:
+        adapter_mode = getattr(self, "_adapter_mode", None)
+        if adapter_mode is None:  # a backend built without __init__ (tests): decide from the model now
+            model = getattr(getattr(self, "model_runner", None), "model", None)
+            adapter_mode = self._adapter_mode = getattr(model, "_adapter_body", None) is not None
+        if adapter_mode:
             # HF-adapters mode: recording runs during the first opaque attention call. Normalize the
             # context here so warmup and serving use the same tensor dispatch keys. (Native models keep the
             # caller's grad mode: their traced-KV / spec-decode graphs were proven under it.)

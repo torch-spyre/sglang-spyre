@@ -21,6 +21,10 @@ from sglang_spyre_backend.hf_adapters import (
     uses_hf_adapters,
     validate_config,
 )
+from sglang_spyre_backend import _flash_attn_probe_compat
+
+# transformers 5.23 x SGLang 0.5.23 (see _flash_attn_probe_compat): before any HF backbone module is imported.
+_flash_attn_probe_compat()
 
 
 class AdapterTransformersMixin:

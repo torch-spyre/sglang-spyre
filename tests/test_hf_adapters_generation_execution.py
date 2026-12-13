@@ -209,7 +209,7 @@ def bind_reference(prepared):
         layer.tp_k_head_num = spec.num_kv_heads
         layer.qk_head_dim = layer.v_head_dim = spec.head_size
         layer.scaling = spec.scale
-        layer.spyre_layer_name = f"attn.{spec.layer_idx}"
+        opaque.set_layer_name(layer, f"attn.{spec.layer_idx}")  # also prebuilds layer._spyre_ln (shared graphs)
         opaque._ATTN_LAYERS[layer.spyre_layer_name] = layer
         attention.bind(PagedAdapterAttention(layer))
     return backend
