@@ -555,6 +555,9 @@ class SpyreAttentionMetadata:
     slot_onehot_cpu: torch.Tensor | None = None
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
+    # sglang-spyre: the decode sequences after the prefills (SGLang's mixed order) that
+    # decode_groups serve; the per-sequence loop then stops before them.
+    num_trailing_decodes: int = 0
 
     # sglang-spyre: the group's KV write index for the step (eager KV write path).
     kv_write_index: list[torch.Tensor] | None = None
@@ -1017,6 +1020,25 @@ class SpyreAttentionMetadataBuilder:
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
 
+        # sglang-spyre: SGLang's mixed chunked prefill (ScheduleBatch.mix_with_running) puts the
+        # running decodes AFTER the extend requests. The trailing one-token sequences then run on
+        # the same batched decode kernels as grouped calls, whose row scatter writes each output to
+        # its real staging row; the prefills before them keep the per-sequence loop.
+        num_trailing_decodes = 0
+        if not per_seq_only and num_decode_seqs == 0 and num_seqs > 1:
+            trailing = _num_leading_decodes(query_lens.tolist()[::-1])
+            if 0 < trailing < num_seqs:
+                decode_groups = self._trailing_decode_groups(
+                    list(range(num_seqs - trailing, num_seqs)),
+                    real_num_blocks if active_block_indices is None else num_active,
+                    block_table,
+                    query_start_loc,
+                    active_block_indices,
+                    attention_mask_stacks,
+                )
+                if decode_groups is not None:
+                    num_trailing_decodes = trailing
+
         return SpyreAttentionMetadata(
             num_actual_tokens=batch.num_actual_tokens,
             num_seqs=num_seqs,
@@ -1051,6 +1073,54 @@ class SpyreAttentionMetadataBuilder:
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
+            num_trailing_decodes=num_trailing_decodes,
+        )
+
+    def _trailing_decode_groups(
+        self,
+        decode_idx: list[int],
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> "list[BatchedDecodeGroup] | None":
+        """sglang-spyre: the batched calls of the decode sequences ``decode_idx`` that follow a
+        batch's prefills. The plan and grouping are upstream's for a decode-only batch of these
+        sequences; every call is a grouped one (its own output buffer, scattered into the rows
+        ``query_start_loc[decode_idx]``). None when no batched kernel takes them."""
+        rest = (blocks_per_seq, block_table, query_start_loc, active_block_indices, attention_mask_stacks)
+        decode_blocks = [blocks_per_seq[i] for i in decode_idx]
+        plan = self._batched_decode_call_plan(decode_blocks)
+        if plan is not None:
+            may_split = not isinstance(plan, SharedSlotPlan) or (
+                plan.num_chunks > 2 + _GROUP_DISPATCH_CHUNKS
+            )
+            uniformity = (sum(decode_blocks) / len(decode_blocks)) / max(1, max(decode_blocks))
+            if not (envs.SPYRE_JAGGED_DECODE and uniformity < 1.0 and may_split):
+                return [self._decode_group(decode_idx, plan, rest)]
+        groups = self._batched_decode_groups(decode_blocks, *rest, decode_idx=decode_idx)
+        if groups is None and plan is not None:
+            return [self._decode_group(decode_idx, plan, rest)]
+        return groups
+
+    def _decode_group(self, members: list[int], plan, rest) -> BatchedDecodeGroup:
+        """One batched call over the sequences ``members`` (upstream's group construction)."""
+        shared_slot_seqs = slot_onehot = None
+        if isinstance(plan, SharedSlotPlan):
+            shared_slot_seqs = self._attn_bucketer.shared_slot_seqs
+            fields, slot_onehot = self._shared_slot_tensors(members, plan, *rest)
+        else:
+            fields = self._batched_decode_tensors(members, plan, *rest)
+        query_start_loc = rest[2]
+        return BatchedDecodeGroup(
+            len(members),
+            # The staging rows the call's outputs scatter to: a decode's one query row.
+            query_start_loc[members].to(torch.int32),
+            *fields,
+            chunk_range=plan.chunk_range,
+            shared_slot_seqs=shared_slot_seqs,
+            slot_onehot_cpu=slot_onehot,
         )
 
     def _batched_decode_call_plan(
@@ -1252,9 +1322,13 @@ class SpyreAttentionMetadataBuilder:
         query_start_loc: torch.Tensor,
         active_block_indices: list | None,
         attention_mask_stacks: list[torch.Tensor],
+        decode_idx: list[int] | None = None,
     ) -> "list[BatchedDecodeGroup] | None":
         """The decode sequences grouped into batched calls. None when one call runs them
-        all, or when a group has no kernel (upstream ``_batched_decode_groups``)."""
+        all, or when a group has no kernel (upstream ``_batched_decode_groups``).
+
+        ``decode_idx`` (sglang-spyre): the batch positions of ``decode_blocks``' sequences,
+        ``range(len(decode_blocks))`` (upstream's leading decodes) when None."""
         bucketer = self._attn_bucketer
 
         def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
@@ -1285,7 +1359,8 @@ class SpyreAttentionMetadataBuilder:
                 return None
         if len(groups) == 1:
             return None
-        out = []
+        if decode_idx is None:
+            decode_idx = list(range(len(decode_blocks)))
         rest = (
             blocks_per_seq,
             block_table,
@@ -1293,26 +1368,12 @@ class SpyreAttentionMetadataBuilder:
             active_block_indices,
             attention_mask_stacks,
         )
+        out = []
         for members in groups:
             members.sort()
             plan = group_plan(members)
             assert plan is not None
-            shared_slot_seqs = slot_onehot = None
-            if isinstance(plan, SharedSlotPlan):
-                shared_slot_seqs = bucketer.shared_slot_seqs
-                fields, slot_onehot = self._shared_slot_tensors(members, plan, *rest)
-            else:
-                fields = self._batched_decode_tensors(members, plan, *rest)
-            out.append(
-                BatchedDecodeGroup(
-                    len(members),
-                    torch.tensor(members, dtype=torch.int32),
-                    *fields,
-                    chunk_range=plan.chunk_range,
-                    shared_slot_seqs=shared_slot_seqs,
-                    slot_onehot_cpu=slot_onehot,
-                )
-            )
+            out.append(self._decode_group([decode_idx[m] for m in members], plan, rest))
         return out
 
     def build_for_variant(
@@ -1481,12 +1542,12 @@ class SpyreAttentionImpl:
                 convert(torch.zeros(shape, dtype=self.model_dtype), device, device_layout=layout),
             )
             # Each grouped dispatch writes its batch here before the scatter into
-            # out_staging; same shape and layout, so it matches the recorded variants. A
-            # shared-slot chunk cap splits calls too.
-            if envs.SPYRE_JAGGED_DECODE or envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS > 0:
-                self._group_staging = convert(
-                    torch.zeros(shape, dtype=self.model_dtype), device, device_layout=layout
-                )
+            # out_staging; same shape and layout, so it matches the recorded variants. Always
+            # allocated here (upstream: under jagged decode or a chunk cap): SGLang's mixed
+            # batches run their trailing decodes as grouped calls.
+            self._group_staging = convert(
+                torch.zeros(shape, dtype=self.model_dtype), device, device_layout=layout
+            )
         return self._staging
 
     def staging_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1984,10 +2045,12 @@ class SpyreAttentionImpl:
         # Past the early return: only the per-sequence loop reads these tables.
         index_tables = self.index_tables(attn_metadata, _target_device)
         self._assert_query_fits_staging(max(aligned_query_lens, default=1))
-        # In a mixed batch, skip the decode rows already written by the batched kernel.
+        # In a mixed batch, skip the decode rows already written by the batched kernel (leading
+        # decodes upstream; trailing ones in SGLang's mixed order).
         seq_start = num_decode_seqs if batched_done else 0
+        seq_end = num_seqs - (attn_metadata.num_trailing_decodes if batched_done else 0)
 
-        for seq_idx in range(seq_start, num_seqs):
+        for seq_idx in range(seq_start, seq_end):
             q_start = int(query_start_loc[seq_idx].item())
             q_end = int(query_start_loc[seq_idx + 1].item())
             kv_len = int(seq_lens[seq_idx].item())
@@ -2187,7 +2250,9 @@ class SpyreAttentionImpl:
                 continue
             recorded.add(realized)
             logger.debug("  [%d/%d] recorded %s in %.2fs", i, len(variants), realized, time.time() - t0)
-        if envs.SPYRE_JAGGED_DECODE or builder.attn_bucketer.splits_shared_slot_calls:
+        # Always (upstream: under jagged decode or a split shared-slot call): a mixed batch's
+        # trailing decodes scatter through it too, at the same seq-bucket row counts.
+        if variants:
             self._record_group_scatter(sorted({v.num_seqs for v in variants}), kv_cache)
         return len(recorded)
 

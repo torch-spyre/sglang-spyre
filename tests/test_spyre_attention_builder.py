@@ -211,6 +211,74 @@ def test_mixed_decode_and_prefill_batch(monkeypatch):
     _close(got, expected)
 
 
+def _spy(monkeypatch, name):
+    calls = []
+    real = getattr(sa, name)
+    monkeypatch.setattr(sa, name, lambda *a, **kw: calls.append(kw) or real(*a, **kw))
+    return calls
+
+
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        # SGLang's mixed chunked prefill: the extend first, the running decodes after it.
+        [(508, 508), (300, 1), (2000, 1), (4100, 1), (7000, 1)],
+        [(40, 37), (300, 1), (2000, 1), (7000, 1)],
+        # A prefill over a radix-cached prefix, then decodes.
+        [(2432, 508), (300, 1), (2000, 1), (7000, 1)],
+        [(130, 2), (64, 1)],
+    ],
+)
+def test_mixed_batch_with_trailing_decodes(seqs, monkeypatch):
+    """The trailing decodes take one shared-slot batched call whose outputs scatter to their own
+    staging rows; the prefill before them keeps the per-sequence kernel."""
+    CONFIG.max_model_len = 8192
+    CONFIG.max_num_seqs = 4
+    prefill_calls = _spy(monkeypatch, "_page_attn_prefill_compiled")
+    decode_calls = _spy(monkeypatch, "_batched_decode_compiled")
+    scatters = _spy(monkeypatch, "_scatter_rows_compiled")
+    got, expected, md = _run(seqs, heads=8, kv_heads=2, head=128, num_pages=400)
+    assert md.num_decode_seqs == 0 and md.num_trailing_decodes == len(seqs) - 1
+    assert [g.rows_cpu.tolist() for g in md.decode_groups] == [[int(md.query_start_loc[s]) for s in range(1, len(seqs))]]
+    assert md.decode_groups[0].shared_slot_seqs == 4
+    assert len(prefill_calls) == 1 and len(decode_calls) == 1 and len(scatters) == 1
+    _close(got, expected)
+
+
+def test_mixed_batch_trailing_decodes_on_per_bucket_kernels(monkeypatch):
+    use_per_bucket_decode(monkeypatch)
+    CONFIG.max_model_len = 8192
+    got, expected, md = _run([(600, 200), (300, 1), (2000, 1), (700, 1)])
+    assert md.num_trailing_decodes == 3 and md.decode_groups[0].padded_num_seqs == 4
+    _close(got, expected)
+
+
+def test_mixed_batch_jagged_trailing_decodes_split(monkeypatch):
+    """Upstream's jagged split applies to the trailing decodes as to a decode-only batch."""
+    from sglang_spyre_backend import spyre_attn_bucketer
+
+    CONFIG.max_model_len = 256 * BLOCK
+    CONFIG.max_num_seqs = 32
+    monkeypatch.setattr(spyre_attn_bucketer, "shared_block_slots", lambda *a, **k: 32)
+    monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+    envs.clear_env_cache()
+    seqs = [(300, 100), (256 * BLOCK, 1)] + [(8 * BLOCK - i, 1) for i in range(31)]
+    got, expected, md = _run(seqs, heads=2, kv_heads=1)
+    assert md.num_trailing_decodes == 32 and len(md.decode_groups) == 2
+    assert sorted(r for g in md.decode_groups for r in g.rows_cpu.tolist()) == list(range(100, 132))
+    _close(got, expected)
+
+
+def test_a_small_cache_serves_trailing_decodes_per_sequence(monkeypatch):
+    """A group whose gather would span the whole cache is declined at dispatch (torch-spyre#4033);
+    the per-sequence loop then serves every sequence, the trailing decode included."""
+    decode_calls = _spy(monkeypatch, "_batched_decode_compiled")
+    got, expected, md = _run([(100, 50), (64, 1)], num_pages=24)
+    g = md.decode_groups[0]
+    assert g.padded_num_seqs * g.blocks_per_chunk >= 24 and not decode_calls
+    _close(got, expected)
+
+
 def test_one_token_extend_joins_the_decode_prefix():
     _, _, md = _run([(300, 1), (65, 1)])
     assert md.num_decode_seqs == 2
@@ -324,7 +392,9 @@ def test_record_graphs_covers_every_dispatch_with_few_variants(monkeypatch):
         return (table, kw[range_arg] is not None, rng["max"] if rng else kw[table].shape[0],
                 kw.get("padded_query_len"), kw.get("slot_onehot") is not None)
 
-    real_p, real_d = sa._page_attn_prefill_compiled, sa._batched_decode_compiled
+    real_p, real_d, real_s = sa._page_attn_prefill_compiled, sa._batched_decode_compiled, sa._scatter_rows_compiled
+    monkeypatch.setattr(sa, "_scatter_rows_compiled",
+                        lambda dst, rows, src: keys.add(("scatter", tuple(rows.shape))) or real_s(dst, rows, src))
     monkeypatch.setattr(sa, "_page_attn_prefill_compiled",
                         lambda **kw: keys.add(key_of(kw, "page_range", "page_index_table")) or real_p(**kw))
     monkeypatch.setattr(sa, "_batched_decode_compiled",
@@ -332,8 +402,11 @@ def test_record_graphs_covers_every_dispatch_with_few_variants(monkeypatch):
     impl = _impl(8, 2, 128)
     assert impl.record_graphs(kv_cache, builder) == 3
     recorded = set(keys)
-    assert len(recorded) == 3
-    for seqs in ([(5000, 1)], [(65, 1), (8000, 1), (300, 1), (1, 1)], [(700, 200)], [(64, 1), (900, 300)]):
+    # Three kernels plus the 4-row grouped-decode scatter.
+    assert len(recorded) == 4 and ("scatter", (4,)) in recorded
+    mixed = ([(2432, 508), (300, 1), (2000, 1), (7000, 1)], [(508, 508), (65, 1), (300, 1), (4100, 1), (7000, 1)],
+             [(40, 37), (8000, 1)])
+    for seqs in ([(5000, 1)], [(65, 1), (8000, 1), (300, 1), (1, 1)], [(700, 200)], [(64, 1), (900, 300)], *mixed):
         batch_blocks = [(kv + BLOCK - 1) // BLOCK for kv, _ in seqs]
         width = 8192 // BLOCK
         table = torch.zeros(len(seqs), width, dtype=torch.int32)
@@ -348,6 +421,8 @@ def test_record_graphs_covers_every_dispatch_with_few_variants(monkeypatch):
         ))
         q_staging, out_staging = impl.staging_buffers(torch.device("cpu"))
         impl.forward(q_staging, out_staging, kv_cache, md)
+        if seqs in mixed:
+            assert md.num_trailing_decodes == len(seqs) - 1
     assert keys == recorded
 
 

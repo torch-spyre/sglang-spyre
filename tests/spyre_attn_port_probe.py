@@ -14,6 +14,9 @@ Kernels a case reaches (spyre-inference 3e880fc ``spyre_attn.py``):
   (8..64 pages, step 8, page group 8).
 - ``width1_*``: ``page_attn_prefill`` at 1 query row over the decode page range (1..64 pages, page group 1, core
   cap 8).
+- ``mixed``: one 508-row prefill over a 1920-token cached prefix (``page_attn_prefill``, 24 pages) and three
+  trailing decodes on the shared-slot ``batched_decode`` as a grouped call, its 4-row output scattered
+  (``_scatter_rows_kernel``) into the decodes' staging rows 508..510.
 - ``decode_*``: ``batched_decode`` on 64 shared block slots, 4 output rows, chunk count 1..4. (At bs <= 4 and 64
   pages a shared-slot call needs at most 4 chunks, and build() only splits a jagged batch past 4 chunks, so the
   grouped-decode scatter is recorded but never dispatched at this config: there is no jagged case.)
@@ -52,6 +55,8 @@ CASES = {
     "decode_bs1_p1": ("decode", [(99, 1)]),
     "decode_bs1_p64": ("decode", [(8099, 1)]),
     "decode_bs4_mixed": ("decode", [(299, 1), (1999, 1), (4099, 1), (6999, 1)]),
+    # SGLang --enable-mixed-chunk: the extend first, the running decodes after it (mix_with_running).
+    "mixed": ("extend", [(1920, 508), (299, 1), (1999, 1), (6999, 1)]),
 }
 
 HEADS, KV_HEADS, HEAD, PAGE, CTX, BUDGET, MAX_SEQS = 8, 2, 128, 128, 8192, 512, 4
@@ -265,9 +270,16 @@ def main() -> int:
         md = next(iter(backend._metadata.values()))
     elapsed = time.time() - t0
 
-    path = (f"shared_slot(rows={md.shared_slot_seqs}, chunks={md.padded_batch_blocks // md.blocks_per_chunk})"
-            if md.shared_slot_seqs else
-            f"per_seq(q={md.aligned_query_lens}, pages={[int(s.shape[0]) for s in md.attention_mask_stacks]})")
+    if md.shared_slot_seqs:
+        path = f"shared_slot(rows={md.shared_slot_seqs}, chunks={md.padded_batch_blocks // md.blocks_per_chunk})"
+    else:
+        n_per_seq = md.num_seqs - md.num_trailing_decodes
+        path = (f"per_seq(q={md.aligned_query_lens[:n_per_seq]}, "
+                f"pages={[int(s.shape[0]) for s in md.attention_mask_stacks[:n_per_seq]]})")
+        if md.num_trailing_decodes:
+            path += " + trailing_decodes(" + ", ".join(
+                f"rows={g.rows_cpu.tolist()} shared_slot={g.shared_slot_seqs} "
+                f"chunks={g.padded_batch_blocks // g.blocks_per_chunk}" for g in md.decode_groups) + ")"
     ok = True
     row = 0
     for r, (cached, new) in enumerate(spec):
