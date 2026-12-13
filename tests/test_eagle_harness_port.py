@@ -67,7 +67,14 @@ def test_platform_hooks():
 
     plat = object.__new__(SpyreSRTPlatform)
     assert plat.supports_speculative_algorithm("EAGLE_HARNESS")
-    assert not plat.supports_speculative_algorithm("EAGLE4") and not plat.supports_speculative_algorithm("DFLASH")
+    assert not plat.supports_speculative_algorithm("EAGLE4")
+    # DFLASH is this backend's SpyreDFlashWorker, on by default since finish/spec (SPYRE_DFLASH defaults to 1);
+    # SPYRE_DFLASH=0 turns it off.
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, {"SPYRE_DFLASH": "0"}):
+        assert not plat.supports_speculative_algorithm("DFLASH")
     assert plat.get_speculative_worker_cls("EAGLE_HARNESS") is None
     fn = plat.get_speculative_cache_locs_fn()
     r2t = torch.arange(40).view(2, 20)
