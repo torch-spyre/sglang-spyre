@@ -227,7 +227,7 @@ def _traced_kv_attention(layer, q, k, v, save_kv_cache: bool):
     once per forward for the padded token bucket) and ``spyre_staging`` (the impl's query / output staging
     buffers).
     """
-    from sglang_spyre_backend.ops.reshape_and_cache_head_major import reshape_and_cache_head_major_kernel
+    from sglang_spyre_backend.ops.reshape_and_cache import reshape_and_cache_kernel
 
     rows = q.shape[0]
     heads, kv_heads, head = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
@@ -235,7 +235,7 @@ def _traced_kv_attention(layer, q, k, v, save_kv_cache: bool):
     slots = layer.spyre_slots.slots
     if save_kv_cache and k is not None and v is not None and slots is not None:
         k_rows, v_rows = layer.spyre_kv_rows
-        reshape_and_cache_head_major_kernel(
+        reshape_and_cache_kernel(
             k.reshape(rows, kv_heads, head), v.reshape(rows, kv_heads, head), k_rows, v_rows, slots
         )
         dep = k_rows

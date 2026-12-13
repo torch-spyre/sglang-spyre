@@ -16,7 +16,11 @@
 
 Ported from ``spyre_inference/envs.py`` at
 ``0ccdbf6ac2da7faacf98db93464b274fb8f40126`` with the same names, defaults and
-caching, so a knob documented there means the same thing here. Knobs that only
+caching, so a knob documented there means the same thing here. The attention knobs
+follow spyre-inference 3e880fc: SPYRE_ATTN_FOR_EACH_TILE (#1699), SPYRE_BATCHED_DECODE
+(#1826), SPYRE_ATTN_KV_BUCKETS / SPYRE_ATTN_KV_LADDER (#1756) and the token-major layout
+behind SPYRE_ATTN_KV_LAYOUT (#1535) are gone upstream and here;
+SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS (#1863) is new. Knobs that only
 steer vLLM's runner or scheduler (device mapping, model-runner selection,
 partial prefills, the TP logits gather, the compile guard) are left out.
 """
@@ -36,43 +40,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spans for kineto trace capture. Off by default: profiled runs are not
     # wall-clock comparable.
     "SPYRE_ATTN_PROFILING": lambda: bool(int(os.getenv("SPYRE_ATTN_PROFILING", "0"))),
-    # When "1" (default), pre-compile every attention variant the run can need during
-    # warmup, so no request pays an Inductor compile mid-serving. "0" falls back to
-    # compiling each variant lazily on first use.
+    # SGLang only (spyre-inference removed it in #1839 and always records): "1" (default)
+    # pre-compiles every attention variant at a layer group's first use, so no request pays
+    # an Inductor compile mid-serving; "0" compiles each variant lazily on first use
+    # (card-free tests).
     "SPYRE_ATTN_RECORD": lambda: bool(int(os.getenv("SPYRE_ATTN_RECORD", "1"))),
-    # When "1", paged attention walks KV pages and batched decode walks logical
-    # block chunks with torch-spyre's `for_each_tile`, so each traced graph holds
-    # one loop body. Enabled by default; "0" runs the same bodies under Python loops.
-    "SPYRE_ATTN_FOR_EACH_TILE": lambda: bool(int(os.getenv("SPYRE_ATTN_FOR_EACH_TILE", "1"))),
-    # Comma-separated kv_len buckets to record, unset uses the SPYRE_ATTN_KV_LADDER preset.
-    "SPYRE_ATTN_KV_BUCKETS": lambda: os.getenv("SPYRE_ATTN_KV_BUCKETS"),
-    # Named KV bucket ladder: pow2 (default), 8_5, 4_3, 9_8 or uniform.
-    "SPYRE_ATTN_KV_LADDER": lambda: os.getenv("SPYRE_ATTN_KV_LADDER") or "pow2",
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.
     "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),
-    # Which KV cache layout the decoder attention backend uses, within a page:
-    #  - "head_major":  [num_blocks, num_kv_heads, block_size, head_size] (default), which
-    #    drops the per-page permute the kernels do before the matmuls and is the only
-    #    layout with a batched decode kernel under the default tiled walk. It always
-    #    compiles attention, even under --enforce-eager, and carries no ALiBi.
-    #  - "token_major": [num_blocks, block_size, num_kv_heads, head_size], the fallback
-    #    for an ALiBi model or a fully eager attention run.
-    "SPYRE_ATTN_KV_LAYOUT": lambda: os.getenv("SPYRE_ATTN_KV_LAYOUT") or "head_major",
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
     "SPYRE_ATTN_MAX_CORES": lambda: int(os.getenv("SPYRE_ATTN_MAX_CORES", "0")),
-    # When "1" (default), enables the batched multi-sequence decode kernel.
-    # Under the default tiled walk it applies only to the
-    # head-major cache, which uses a split page index, so a token-major run keeps
-    # the per-seq loop whatever this is set to.
-    "SPYRE_BATCHED_DECODE": lambda: bool(int(os.getenv("SPYRE_BATCHED_DECODE", "1"))),
     # When "1" (default), a decode batch spanning several KV buckets runs one batched
     # dispatch per bucket group instead of padding every sequence to the longest.
     "SPYRE_JAGGED_DECODE": lambda: bool(int(os.getenv("SPYRE_JAGGED_DECODE", "1"))),
+    # The most chunks, the for_each_tile loop count, one shared-slot batched decode call runs:
+    # "32" by default. A shorter range costs every launch less host time; a batch needing more
+    # chunks runs as several calls. Raised to what one max_model_len sequence needs if it is
+    # below. "0" or below: no cap, the range reaches what max_num_seqs sequences at
+    # max_model_len need, so a batch never splits.
+    "SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS": lambda: int(
+        os.getenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "32")
+    ),
     # When "1" (default), build each linear layer's transposed weight on the host in
     # blocks of source rows. A plain `w.t().contiguous()` copies on one thread; the
     # blocked copy runs on torch's CPU threads and cuts model load time. Bit-identical.

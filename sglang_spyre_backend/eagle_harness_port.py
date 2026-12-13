@@ -837,7 +837,7 @@ def draft_traced_attention(self, q, k, v, forward_batch=None, save_kv_cache: boo
     core runs on whichever backend owns the forward (:class:`_DraftCoreRouter`): the draft rows' metadata in a
     draft step / decode extend, the paged backend's in the prompt pass."""
     from sglang_spyre_backend.opaque import layer_name_of
-    from sglang_spyre_backend.ops.reshape_and_cache_head_major import reshape_and_cache_head_major_kernel
+    from sglang_spyre_backend.ops.reshape_and_cache import reshape_and_cache_kernel
 
     if kwargs:
         raise NotImplementedError(f"Spyre attention does not support {sorted(kwargs)} (sinks, rope fusion, ...)")
@@ -848,7 +848,7 @@ def draft_traced_attention(self, q, k, v, forward_batch=None, save_kv_cache: boo
     if save_kv_cache and k is not None and v is not None:
         k_rows, v_rows = self.spyre_kv_rows
         index = slots.heads if slots.heads is not None else draft_write_index(slots.base, kv_heads, self.spyre_block)
-        reshape_and_cache_head_major_kernel(
+        reshape_and_cache_kernel(
             k.reshape(rows, kv_heads, head), v.reshape(rows, kv_heads, head), k_rows, v_rows, index
         )
         dep = k_rows
@@ -1129,7 +1129,9 @@ def spyre_draft_row_attention_cls():
                 first = lo - lo % block
                 real = (hi - 1) // block - first // block + 1
                 if fixed is None:
-                    nb = paged._groups[spec]._pad_num_blocks(real)
+                    # spyre-inference 3e880fc: the builder's declared page range (one dynamic kernel
+                    # for every page count; a prefill-width walk in multiples of the page group).
+                    nb = paged._groups[spec]._pad_num_blocks(real, prefill=rows_per_request > 1)
                 elif trim:
                     nb = self._trimmed_blocks(paged._groups[spec], real, fixed)
                 else:
@@ -1174,9 +1176,16 @@ def spyre_draft_row_attention_cls():
                 padded_num_blocks=[s.shape[0] for s in stacks],
                 page_index_tables_cpu=tables,
             )
+            if fixed is None:
+                # The page counts came from the builder's page range: the impl uploads the tables with
+                # its reservation (build_index_tables) and walks them on its dynamic kernels.
+                bucketer = paged._groups[spec].attn_bucketer
+                md.page_range = bucketer.page_range
+                md.prefill_page_range = bucketer.prefill_page_range
             if cached:
                 device = paged.device
-                md.kernel_index_tables = [self._upload(("pages", b), t, device) for b, t in enumerate(tables)]
+                if fixed is not None:
+                    md.kernel_index_tables = [self._upload(("pages", b), t, device) for b, t in enumerate(tables)]
                 if fast:  # the query-row tables never change: their card copies are reused without a compare
                     md.query_row_tables = [self._query_rows(b, rows_per_request, device) for b in range(bs)]
                 else:
