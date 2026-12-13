@@ -19,6 +19,15 @@ config mock is our ``BucketerConfig`` dataclass, and the pooling-runner cap (not
 is dropped. The page-range tests import torch-spyre's inductor config (no device).
 """
 
+import pytest as _pytest  # noqa: E402
+
+from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
+
+if _attn_select.legacy():  # spyre-inference 3e880fc port tests; tests/legacy_attn/ covers the legacy path
+    _pytest.skip("3e880fc attention-port test: this process runs the legacy path (attn_select)",
+                 allow_module_level=True)
+
+
 from dataclasses import FrozenInstanceError, dataclass
 
 import pytest

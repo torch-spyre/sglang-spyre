@@ -18,6 +18,15 @@ Ported from spyre-inference 3e880fc ``tests/attention/test_decode_grouping.py``;
 config fixture is ``_attn_helpers.CONFIG``.
 """
 
+import pytest as _pytest  # noqa: E402
+
+from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
+
+if _attn_select.legacy():  # spyre-inference 3e880fc port tests; tests/legacy_attn/ covers the legacy path
+    _pytest.skip("3e880fc attention-port test: this process runs the legacy path (attn_select)",
+                 allow_module_level=True)
+
+
 import pytest
 import torch
 from _attn_helpers import _build_metadata, reset_config, use_per_bucket_decode
