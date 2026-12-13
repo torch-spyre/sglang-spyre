@@ -124,6 +124,7 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
         tp = int(getattr(server_args, "tp_size", 1) or 1)
         os.environ[TP_SIZE_ENV] = str(tp)
+        _pin_cards_for_job(tp)
         # Spawn threads: split the host cores across the rank processes.
         try:
             from sglang_spyre_backend.threading_config import configure_threading
@@ -342,6 +343,26 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
         # 3. pin device + ensure the device-module stubs are present
         if hasattr(torch, "spyre"):
+            # Which physical card this rank opens: flex maps the rank through SPYRE_DEVICES to
+            # AIU_WORLD_RANK_<index> (flex getPCIeAddressForRank); without SPYRE_DEVICES rank r
+            # opens card r. Logged as spyre-inference's worker does (worker.py init_device).
+            devices = os.environ.get("SPYRE_DEVICES")
+            if os.environ.get("SPYRE_REQUIRE_PINNED_CARDS") == "1" and not devices:
+                # Multi-tenant hosts: an unpinned TP rank 0 lands on card 0, whoever holds it.
+                raise RuntimeError("SPYRE_REQUIRE_PINNED_CARDS=1 but SPYRE_DEVICES is not set")
+            picked = devices.split(",")[local_rank].strip() if devices else str(local_rank)
+            import sys as _sys
+
+            print(
+                f"Spyre device selection: local_rank={local_rank} SPYRE_DEVICES={devices!r} "
+                f"AIU_WORLD_SIZE={os.environ.get('AIU_WORLD_SIZE')} "
+                f"SPYRE_COMMS_SESSION_DIR={os.environ.get('SPYRE_COMMS_SESSION_DIR')} "
+                f"pcie_address={os.environ.get(f'AIU_WORLD_RANK_{picked}', 'unknown')}",
+                file=_sys.stderr, flush=True,
+            )
+            if os.environ.get("SPYRE_DEVICE_SELECTION_ONLY") == "1":
+                # Dry run of a launch form: report every rank's card and stop before opening it.
+                raise SystemExit("SPYRE_DEVICE_SELECTION_ONLY=1: stopping before the card opens")
             # spyre-inference pins the card before building spyreccl
             # (spyre_worker.py init_device); each rank owns card LOCAL_RANK.
             torch.spyre.set_device(local_rank)
@@ -421,3 +442,28 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
     def get_dispatch_key_name(self) -> str:
         return "spyre"
+
+
+def _pin_cards_for_job(tp: int) -> None:
+    """A job on a subset of a host's cards, as spyre-inference's parallel runner launches one
+    (tests/plugin/spyre_testing_plugin/parallel.py ``job_env``): ``SPYRE_DEVICES`` names the cards,
+    ``AIU_WORLD_SIZE`` is their count (the pod login script sets it to every card on the host),
+    and spyre-comms gets a session dir of its own (outside torchrun every job would share
+    ``ibm.spyrecomms.<euid>.-1`` and delete the other's collective bundles). Set in the launching
+    process, before the rank processes are spawned, so every rank inherits it."""
+    import os
+
+    devices = [d.strip() for d in os.environ.get("SPYRE_DEVICES", "").split(",") if d.strip()]
+    if not devices:
+        return
+    if len(devices) != tp:
+        raise ValueError(
+            f"SPYRE_DEVICES={os.environ['SPYRE_DEVICES']!r} names {len(devices)} card(s) for --tp-size {tp}: "
+            "the lowered collectives span the whole comms world, so it must name exactly tp cards"
+        )
+    os.environ["AIU_WORLD_SIZE"] = str(len(devices))
+    os.environ.setdefault(
+        "SPYRE_COMMS_SESSION_DIR",
+        f"ibm.spyrecomms.{os.geteuid()}.sglang-{os.getpid()}-cards-{'-'.join(devices)}",
+    )
+
