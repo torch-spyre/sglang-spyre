@@ -42,7 +42,11 @@ def write_profile(prof, out: str) -> None:
 def start_profile():
     from torch.profiler import ProfilerActivity, profile
 
-    prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1], record_shapes=True)
+    # SPYRE_TORCH_PROF_STACK=1: Python call stacks on host events (locates the call site of a copy / sync).
+    stack = os.environ.get("SPYRE_TORCH_PROF_STACK") == "1"
+    prof = profile(
+        activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1], record_shapes=True, with_stack=stack
+    )
     prof.__enter__()
     return prof
 
