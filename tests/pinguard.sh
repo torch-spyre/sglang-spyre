@@ -10,6 +10,7 @@ export SPYRE_DEVICES=$CARDS
 # spyre-comms session dir of its own.
 export AIU_WORLD_SIZE=$(echo $CARDS | tr ',' '\n' | wc -l)
 export SPYRE_COMMS_SESSION_DIR=${SPYRE_COMMS_SESSION_DIR:-ibm.spyrecomms.$(id -u).pinguard-$$-cards-${CARDS//,/-}}
+case "$SPYRE_COMMS_SESSION_DIR" in */*) echo "PINGUARD REFUSED: SPYRE_COMMS_SESSION_DIR must be a bare name (spyreccl: single path component), got $SPYRE_COMMS_SESSION_DIR"; exit 8;; esac
 echo "PINGUARD job: SPYRE_DEVICES=$SPYRE_DEVICES AIU_WORLD_SIZE=$AIU_WORLD_SIZE SPYRE_COMMS_SESSION_DIR=$SPYRE_COMMS_SESSION_DIR"
 N=$(echo $CARDS | tr ',' '\n' | wc -l)
 ADDRS=$(echo "$PCIDEVICE_IBM_COM_AIU_PF" | tr ',' '\n' | sort)
