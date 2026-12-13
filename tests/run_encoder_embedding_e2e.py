@@ -48,6 +48,29 @@ def st_pooling(model_path: str):
     return mode, normalize
 
 
+def _vfio_devices() -> dict[int, int]:
+    """``{pid: vfio-device fd count}`` over this process's descendants."""
+    children, todo = set(), [os.getpid()]
+    while todo:
+        pid = todo.pop()
+        try:
+            with open(f"/proc/{pid}/task/{pid}/children") as f:
+                kids = [int(k) for k in f.read().split()]
+        except OSError:
+            continue
+        children.update(kids)
+        todo += kids
+    out = {}
+    for pid in children | {os.getpid()}:
+        try:
+            n = sum("vfio-device" in os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            continue
+        if n:
+            out[pid] = n
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -104,6 +127,10 @@ def main():
     t0 = time.time()
     engine = sgl.Engine(**settings)
     report["startup_s"] = round(time.time() - t0, 1)
+    report["vfio_devices"] = _vfio_devices()
+    if not report["host_body"] or report["vfio_devices"]:
+        # Multi-tenant pods: the engine must hold exactly the one card SPYRE_DEVICES pins.
+        assert sum(report["vfio_devices"].values()) == 1 and os.environ.get("SPYRE_DEVICES"), report["vfio_devices"]
     try:
         if cross:
             def score(batch):
