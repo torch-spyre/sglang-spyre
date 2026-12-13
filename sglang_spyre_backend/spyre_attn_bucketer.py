@@ -277,6 +277,11 @@ class SpyreAttnBucketer:
             "SPYRE_ATTN_QUERY_BUCKETS",
             lambda: sorted({1, *range(step, max_batched + 1, step), max_batched}),
         )
+        # SGLang port: fixed query lengths a run also reaches (the speculative verify
+        # width), recorded as their own buckets rather than padded to a prefill step.
+        extra = [int(q) for q in getattr(config, "extra_query_buckets", ()) if 1 < int(q) <= max_batched]
+        if extra:
+            self._query_buckets = sorted(set(self._query_buckets) | set(extra))
 
         # Default: the SPYRE_ATTN_KV_LADDER preset. Sparse because the recorded set is a
         # product of both axes; the extra padding each bucket costs is absorbed by the mask.

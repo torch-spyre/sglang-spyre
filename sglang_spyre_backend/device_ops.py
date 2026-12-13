@@ -59,6 +59,26 @@ def _rmsnorm_forward_spyre(self, x, residual=None, post_residual_addition=None, 
     return x, residual
 
 
+def _gemma_rmsnorm_forward_spyre(self, x, residual=None, post_residual_addition=None, **_):
+    """SGLang's ``GemmaRMSNorm.forward_native`` (Qwen3.5, Gemma 2/3): fp32 math,
+    fused residual add first, weight applied as ``1 + w``."""
+    orig_dtype = x.dtype
+    x = x.to(torch.float32)
+    if residual is not None:
+        if post_residual_addition is not None:
+            residual = residual + post_residual_addition
+        x = x + residual.to(torch.float32)
+        residual = x.to(orig_dtype)
+    variance = x.pow(2).mean(dim=-1, keepdim=True)
+    x = x * torch.rsqrt(variance + self.variance_epsilon)
+    # The loader-built ``gemma_weight`` (= 1 + w) keeps the parameter's layout; a
+    # ``1.0 + weight`` made here is a fresh tensor whose stick layout cannot
+    # broadcast against x ("mixed EA"), which failed the eager final norm.
+    weight = self.gemma_weight
+    x = (x.to(weight.dtype) * weight).to(orig_dtype)
+    return x if residual is None else (x, residual)
+
+
 def _gemma4_rmsnorm_forward_spyre(self, x):
     """SGLang's ``Gemma4RMSNorm.forward_cuda`` semantics in fp32 native math.
 
@@ -204,12 +224,18 @@ def register_spyre_ops() -> list[str]:
             mod = __import__(module_path, fromlist=[cls_name])
             op_cls = getattr(mod, cls_name)
             BaseFusedOp.register_oot_forward(op_cls, fn, SPYRE_KEY)
+            # SGLang 0.5.23 dispatches through ``fn.__get__(op)``; dynamo, tracing
+            # that bound method inside a compiled block, looks it up again by name
+            # on the module, so the name must resolve on the class.
+            if not hasattr(op_cls, fn.__name__):
+                setattr(op_cls, fn.__name__, fn)
             registered.append(cls_name)
         except Exception:
             pass
 
     _reg("sglang.srt.layers.layernorm", "RMSNorm", _rmsnorm_forward_spyre)
     _reg("sglang.srt.layers.layernorm", "Gemma4RMSNorm", _gemma4_rmsnorm_forward_spyre)
+    _reg("sglang.srt.layers.layernorm", "GemmaRMSNorm", _gemma_rmsnorm_forward_spyre)
     _reg("sglang.srt.layers.activation", "SiluAndMul", _silu_and_mul_forward_spyre)
     _reg("sglang.srt.layers.activation", "GeluAndMul", _gelu_and_mul_forward_spyre)
     # BaseFusedOp dispatch keys on the concrete class name.

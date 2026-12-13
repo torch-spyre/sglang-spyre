@@ -43,7 +43,9 @@ from typing import Callable, NamedTuple, TypeVar
 
 import torch
 
-from sglang_spyre_backend import envs
+from sglang_spyre_backend import attn_dynamic_kv as dyn_kv
+from sglang_spyre_backend import envs, stall_probe
+from sglang_spyre_backend.canonical_dispatch import canonical_dispatch
 from sglang_spyre_backend.custom_ops.utils import convert, row_outermost_layout
 from sglang_spyre_backend.ops import tile_loop
 from sglang_spyre_backend.ops.batched_decode_head_major import (
@@ -85,8 +87,86 @@ _page_attn_decode_compiled = torch.compile(
 _batched_decode_compiled = torch.compile(
     batched_decode_head_major_kernel, dynamic=False, fullgraph=USE_FOR_EACH_TILE
 )
+
+
+def _attn_guard_skip(compiled):
+    """``SPYRE_ATTN_GUARD_SKIP=1``: the attention core's compiled kernels skip dynamo guard evaluation for input
+    signatures they already ran fully guarded (``model_wrapper.guard_skip``, as the GDN graphs do), because the
+    opaque op body runs under full guards (``model_wrapper.full_guards``) and these kernels are called once per
+    layer per step with ~7 tensor guards each. Only fullgraph kernels (the tiled walk): a nested frame would
+    inherit the skip stance."""
+    import os
+
+    if os.environ.get("SPYRE_ATTN_GUARD_SKIP", "0") != "1" or not USE_FOR_EACH_TILE:
+        return compiled
+    from sglang_spyre_backend.model_wrapper import guard_skip
+
+    return guard_skip(compiled)
+
+
+# SPYRE_CANONICAL_DISPATCH=1: every caller (the warmup recorder, the opaque op body, the draft's eager paths) hits
+# the same cache entry, instead of one entry per caller dispatch state (canonical_dispatch.py; stalls S1/S2/S4).
+_page_attn_prefill_compiled = canonical_dispatch(_attn_guard_skip(_page_attn_prefill_compiled))
+_page_attn_decode_compiled = canonical_dispatch(_attn_guard_skip(_page_attn_decode_compiled))
+_batched_decode_compiled = canonical_dispatch(_attn_guard_skip(_batched_decode_compiled))
 # Always compiled: eager index_copy_ rejects an int32 index and falls back to CPU.
-_reshape_compiled = torch.compile(reshape_and_cache_head_major_kernel, dynamic=False)
+_reshape_compiled = canonical_dispatch(torch.compile(reshape_and_cache_head_major_kernel, dynamic=False))
+
+
+def _gather_kv_rows(k_rows, v_rows, index: list[torch.Tensor]):
+    """``[T, num_kv_heads, D]`` K and V of the slot rows ``index[h]`` (one index per
+    head, as the KV write takes them, torch-spyre#3851)."""
+    k = torch.stack([k_rows.index_select(0, idx) for idx in index], dim=1)
+    v = torch.stack([v_rows.index_select(0, idx) for idx in index], dim=1)
+    return k, v
+
+
+def _gather_compiled(k_rows, v_rows, index):
+    # Host pages (CPU tests, reference runs) gather eagerly; Spyre compiles it like
+    # the KV write. NOTE: the Spyre form is not yet validated on a card.
+    if k_rows.device.type != "spyre":
+        return _gather_kv_rows(k_rows, v_rows, index)
+    return _gather_rows_compiled(k_rows, v_rows, index)
+
+
+_gather_rows_compiled = canonical_dispatch(torch.compile(_gather_kv_rows, dynamic=False))
+
+
+def _gather_slot_rows(k_folded, v_folded, page_rows, onehot, num_tokens, num_kv_heads):
+    """``[T, num_kv_heads, D]`` K and V of T token slots, read on the card.
+
+    k/v_folded: the cache folded to ``[pages * kv, block_size, D]``, whose device dim 0
+        is the (page, kv_head) row (``head_major_kv_layout``).
+    page_rows: ``[T * kv, 1]`` int32, entry ``t * kv + h`` = slot t's folded row
+        ``page * kv + h``.
+    onehot: ``[T * kv, 1, block_size]`` in the cache dtype, 1 at slot t's page offset.
+
+    A row index into ``k_rows = k_pages.view(-1, D)`` spans two device dims (page and
+    in-page offset) and fails inductor codegen (KeyError 'out', _build_coord_info). So the
+    gather takes whole pages on device dim 0 -- the decode kernel's ``k_pages[rows]`` form,
+    subscripted with a ``[E, 1]`` index so the entry axis is not the index's stick axis --
+    and the in-page row comes out of an exact one-hot bmm (one 1.0 * x term, the rest 0).
+    """
+    entries, block_size, head_size = page_rows.shape[0], k_folded.shape[1], k_folded.shape[2]
+    k_page = k_folded[page_rows].reshape(entries, block_size, head_size)
+    v_page = v_folded[page_rows].reshape(entries, block_size, head_size)
+    k = torch.matmul(onehot, k_page).reshape(num_tokens, num_kv_heads, head_size)
+    v = torch.matmul(onehot, v_page).reshape(num_tokens, num_kv_heads, head_size)
+    return k, v
+
+
+# Its own graph: the gathered rows are a fresh buffer before the store graph (the proven
+# KV write, _reshape_compiled) writes, so overlapping src/dst read the old rows. Reading
+# and writing one cache in one graph miscomputed on device at several heads.
+_gather_slot_rows_compiled = canonical_dispatch(torch.compile(_gather_slot_rows, dynamic=False))
+
+
+class SpyreSlotMove(NamedTuple):
+    """Device index tables of one ``kv[dst] = kv[src]`` move for one cache geometry."""
+
+    page_rows: torch.Tensor
+    onehot: torch.Tensor
+    dst_index: list[torch.Tensor]
 
 _SPYRE_CORES = 32
 _LX_ATTN_CORES = 8
@@ -130,6 +210,10 @@ class SeqBatch:
     ``query_start_loc`` [num_seqs + 1] and ``seq_lens`` [num_seqs] are host int32;
     ``block_table`` [num_seqs, max_blocks] holds physical page ids; ``slot_mapping``
     [num_tokens] holds the KV slot of every new token (page * block_size + offset).
+
+    ``tree_masks`` (speculative verify): per sequence ``None`` (causal) or a
+    ``[query_len, query_len]`` bool mask over the sequence's own new tokens (row
+    ``i`` sees new token ``j``); the committed keys before them stay visible.
     """
 
     query_start_loc: torch.Tensor
@@ -137,6 +221,7 @@ class SeqBatch:
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     causal: bool = True
+    tree_masks: list | None = None
 
     @property
     def num_seqs(self) -> int:
@@ -173,6 +258,9 @@ class SpyreAttentionMetadata:
     attention_mask_stacks_device: list[torch.Tensor | None] | None = None
     # One per step: the KV write index, published for the whole group.
     kv_write_index: list[torch.Tensor] | None = None
+    # SPYRE_ATTN_DYNAMIC_KV: the declared (min, max) page range; the step's page tables and mask stacks are then
+    # declared on dim 0 at the real page count (attn_dynamic_kv). None: the static bucketed walk.
+    kv_dyn_range: tuple[int, int] | None = None
     extra: dict = field(default_factory=dict)
 
 
@@ -201,7 +289,11 @@ def _mirror_mask_stack(
         attn_metadata.attention_mask_stacks_device = stacks_device
     stack_device = stacks_device[seq_idx]
     if stack_device is None:
-        stack_device = convert(attn_metadata.attention_mask_stacks[seq_idx], device=device)
+        stack = attn_metadata.attention_mask_stacks[seq_idx]
+        if attn_metadata.kv_dyn_range is not None and stack.shape[0] > 0:
+            stack_device = dyn_kv.declare(stack, device, *attn_metadata.kv_dyn_range, convert)
+        else:
+            stack_device = convert(stack, device=device)
         stacks_device[seq_idx] = stack_device
     return stack_device
 
@@ -276,6 +368,16 @@ class SpyreAttentionMetadataBuilder:
         )
         return padded
 
+    def _dynamic_kv(self) -> bool:
+        return dyn_kv.enabled() and self.sliding_window is None
+
+    def _walk_pages(self, num_blocks: int) -> int:
+        """The page count a sequence's walk runs at: the KV ladder bucket, or under SPYRE_ATTN_DYNAMIC_KV its
+        real count (at least the declared minimum)."""
+        if self._dynamic_kv():
+            return dyn_kv.pad_pages(num_blocks, self._attn_bucketer.num_blocks_buckets[-1])
+        return self._pad_num_blocks(num_blocks)
+
     def _max_active_blocks(self, num_blocks: int, aligned_query_len: int) -> int:
         if num_blocks == 0:
             return 0
@@ -292,8 +394,15 @@ class SpyreAttentionMetadataBuilder:
         apply_causal_mask: bool,
         aligned_query_len: int,
         aligned_max_seq_len: int,
+        tree_masks: list | None = None,
     ) -> torch.Tensor:
-        """Additive mask for the non-sliding-window path, vectorized over sequences."""
+        """Additive mask for the non-sliding-window path, vectorized over sequences.
+
+        ``tree_masks[s]`` (``[query_len, query_len]`` bool, or None) replaces the
+        causal tail of sequence ``s``: its new keys ``[context, seq_len)`` follow the
+        tree, every committed key stays visible. Bucket-padding query rows repeat the
+        last real row, as the causal path does.
+        """
         assert self.sliding_window is None
         q_pos = torch.arange(aligned_query_len)
         kv_pos = torch.arange(aligned_max_seq_len)
@@ -304,6 +413,15 @@ class SpyreAttentionMetadataBuilder:
             context_lens = seq_lens - query_lens
             causal_limit = (context_lens.unsqueeze(1) + q_pos).unsqueeze(2)
             attend = attend & (kv_pos.unsqueeze(0).unsqueeze(0) <= causal_limit)
+        if tree_masks is not None and any(m is not None for m in tree_masks):
+            attend = attend.clone()
+            for row, tree in enumerate(tree_masks):
+                if tree is None:
+                    continue
+                n = int(query_lens[row])
+                ctx = int(seq_lens[row]) - n
+                tree = tree.to(torch.bool).reshape(n, n)
+                attend[row, :, ctx : ctx + n] = tree[q_pos[row]]
         return torch.where(
             ~attend,
             torch.tensor(torch.finfo(self.model_dtype).min, dtype=self.model_dtype),
@@ -408,7 +526,7 @@ class SpyreAttentionMetadataBuilder:
         if self.sliding_window is None:
             for s in range(num_seqs):
                 real_num_blocks.append((int(seq_lens[s]) + block_size - 1) // block_size)
-            padded_num_blocks = [self._pad_num_blocks(n) for n in real_num_blocks]
+            padded_num_blocks = [self._walk_pages(n) for n in real_num_blocks]
             attention_mask_stacks = [
                 torch.empty(0, aligned, block_size, dtype=self.model_dtype)
                 for aligned in aligned_query_lens
@@ -421,6 +539,7 @@ class SpyreAttentionMetadataBuilder:
                     apply_causal_mask and aligned_query_len > 1,
                     aligned_query_len,
                     max(padded_num_blocks[s] for s in group) * block_size,
+                    None if batch.tree_masks is None else [batch.tree_masks[s] for s in group],
                 )
                 if aligned_query_len == 1:
                     tiles_by_block = mask_cpu.reshape(
@@ -437,6 +556,8 @@ class SpyreAttentionMetadataBuilder:
                         .contiguous()
                     )
         else:
+            if batch.tree_masks is not None and any(m is not None for m in batch.tree_masks):
+                raise NotImplementedError("tree verify masks on a sliding-window layer group")
             active_block_indices = []
             for s in range(num_seqs):
                 kv_len_s = int(seq_lens[s])
@@ -495,6 +616,9 @@ class SpyreAttentionMetadataBuilder:
             padded_num_blocks=padded_num_blocks,
             page_index_tables_cpu=page_index_tables_cpu,
             num_decode_seqs=num_decode_seqs,
+            kv_dyn_range=(
+                dyn_kv.page_range(self._attn_bucketer.num_blocks_buckets[-1]) if self._dynamic_kv() else None
+            ),
         )
         if not per_seq_only and envs.SPYRE_BATCHED_DECODE and num_decode_seqs > 0:
             blocks_per_seq = real_num_blocks if active_block_indices is None else num_active
@@ -721,6 +845,60 @@ class SpyreHeadMajorAttention:
         k_rows, v_rows = self.kv_slot_views(kv_cache)
         _reshape_compiled(key, value, k_rows, v_rows, write_index)
 
+    def prepare_move(
+        self, src: torch.Tensor, dst: torch.Tensor, dtype: torch.dtype, device: torch.device
+    ) -> SpyreSlotMove:
+        """Upload a Spyre move's index tables once; every layer of the same KV-head count,
+        block size and cache dtype reuses them."""
+        src = src.to("cpu", torch.int64).reshape(-1)
+        kv, bs = self.num_kv_heads, self.block_size
+        page = torch.div(src, bs, rounding_mode="floor")
+        rows = (page[:, None] * kv + torch.arange(kv)).reshape(-1, 1).to(torch.int32)
+        onehot = torch.zeros(src.shape[0], kv, 1, bs, dtype=dtype)
+        onehot[torch.arange(src.shape[0]), :, 0, src % bs] = 1.0
+        return SpyreSlotMove(
+            convert(rows, device=device),
+            convert(onehot.reshape(-1, 1, bs), device=device),
+            self.kv_write_index(dst.to("cpu", torch.int64).reshape(-1), device),
+        )
+
+    def move_slots(
+        self,
+        kv_cache: SpyrePagedKVCache,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        prepared: SpyreSlotMove | None = None,
+    ) -> None:
+        """``kv[dst] = kv[src]`` for token slots (all KV heads), gather-then-store, so
+        overlapping tables read the old rows. The store is the traced KV write. Static
+        width: callers pad with no-op ``src == dst`` entries.
+
+        On Spyre the gather is :func:`_gather_slot_rows` (whole pages + one-hot row pick),
+        all T slots and heads in one launch; ``prepared`` is :meth:`prepare_move`'s tables.
+        """
+        k_pages, v_pages = kv_cache
+        device = k_pages.device
+        k_rows, v_rows = self.kv_slot_views(kv_cache)
+        if device.type == "spyre":
+            assert k_pages.dtype == self.model_dtype, "Spyre KV move needs a model-dtype cache"
+            if prepared is None:
+                prepared = self.prepare_move(src, dst, k_pages.dtype, device)
+            k_folded, v_folded = self._folded_pages(k_pages, v_pages)
+            key, value = _gather_slot_rows_compiled(
+                k_folded,
+                v_folded,
+                prepared.page_rows,
+                prepared.onehot,
+                src.numel(),
+                self.num_kv_heads,
+            )
+            _reshape_compiled(key, value, k_rows, v_rows, prepared.dst_index)
+            return
+        src_index = self.kv_write_index(src.to(torch.int64), device)
+        dst_index = self.kv_write_index(dst.to(torch.int64), device)
+        key, value = _gather_compiled(k_rows, v_rows, src_index)
+        self.do_kv_cache_update(key, value, kv_cache, dst_index)
+
     def _folded_pages(self, k_pages: torch.Tensor, v_pages: torch.Tensor) -> SpyrePagedKVCache:
         if self._folded is None:
             shape = (k_pages.shape[0] * k_pages.shape[1], k_pages.shape[2], k_pages.shape[3])
@@ -820,9 +998,14 @@ class SpyreHeadMajorAttention:
         num_blocks,
         padded_query_len,
         out,
+        kv_dyn_range=None,
     ):
         assert row_table.shape == (padded_query_len,)
         assert index_table.shape[0] == num_blocks
+        if kv_dyn_range is not None:
+            # The walk reads the page count off the declared tensors; a varying Python int would be a
+            # specialized graph constant under dynamic=False.
+            num_blocks = 0
         if padded_query_len > 1:
             return _run_with_capped_cores(
                 self.num_kv_heads * padded_query_len,
@@ -841,6 +1024,7 @@ class SpyreHeadMajorAttention:
                 self.head_size,
                 self.logits_soft_cap,
                 out,
+                *(() if kv_dyn_range is None else (None, kv_dyn_range)),
             )
         k_folded, v_folded = self._folded_pages(k_pages, v_pages)
         kv_row_pool = self._kv_row_pool(k_pages.shape[0], query.device)
@@ -863,6 +1047,7 @@ class SpyreHeadMajorAttention:
             self.block_size,
             self.logits_soft_cap,
             out,
+            *(() if kv_dyn_range is None else (None, kv_dyn_range)),
         )
 
     def forward(
@@ -874,6 +1059,8 @@ class SpyreHeadMajorAttention:
     ) -> None:
         """Attention over the staged query rows into ``out_staging`` (upstream
         ``_online_softmax_attention``, pre-staged path)."""
+        if stall_probe.PROBE is not None:
+            stall_probe.PROBE.beat()
         k_pages, v_pages = kv_cache
         device = k_pages.device
         num_seqs = attn_metadata.num_seqs
@@ -887,10 +1074,19 @@ class SpyreHeadMajorAttention:
         else:
             seq_start = 0
 
+        dyn = attn_metadata.kv_dyn_range
         if attn_metadata.kernel_index_tables is None:
             attn_metadata.kernel_index_tables = [
-                convert(t, device=device) for t in attn_metadata.page_index_tables_cpu
+                dyn_kv.declare(t, device, *dyn, convert) if dyn is not None and t.shape[0] > 0
+                else convert(t, device=device)
+                for t in attn_metadata.page_index_tables_cpu
             ]
+            if dyn is not None:
+                # The group's later layers reuse these declared tables (and mask stacks) for this step.
+                attn_metadata.extra["kv_dyn_declared"] = True
+        elif dyn is not None and not attn_metadata.extra.get("kv_dyn_declared"):
+            # Tables a caller uploaded itself carry no declaration: walk them statically.
+            dyn = None
         if attn_metadata.query_row_tables is None:
             attn_metadata.query_row_tables = _build_query_row_tables(attn_metadata, device)
         assert max(attn_metadata.aligned_query_lens, default=1) < self.staging_rows
@@ -902,7 +1098,9 @@ class SpyreHeadMajorAttention:
                 q_end = int(attn_metadata.query_start_loc[seq_idx + 1])
                 out_staging[q_start:q_end] = 0.0
                 continue
-            mask_stack = _mirror_mask_stack(attn_metadata, seq_idx, device)[:num_blocks]
+            mask_stack = _mirror_mask_stack(attn_metadata, seq_idx, device)
+            if dyn is None:
+                mask_stack = mask_stack[:num_blocks]
             self._run_page_attn(
                 q_staging,
                 attn_metadata.query_row_tables[seq_idx],
@@ -913,6 +1111,7 @@ class SpyreHeadMajorAttention:
                 num_blocks,
                 attn_metadata.aligned_query_lens[seq_idx],
                 out_staging,
+                dyn,
             )
 
     def record_graphs(
@@ -989,6 +1188,51 @@ class SpyreHeadMajorAttention:
             time.time() - t0,
         )
         return len(recorded)
+
+    @staticmethod
+    def fixed_variant_metadata(num_blocks: int, rows: int, block_size: int, dtype: torch.dtype):
+        """One sequence of ``rows`` query rows over ``num_blocks`` pages, built the way a forward that bypasses
+        the bucketer builds its metadata (``eagle_harness_port.SpyreDraftRowAttention._metadata``: non-causal, its own mask
+        stack and page table): every page is page 0 (the reserved padding page) and every key is visible."""
+        return SpyreAttentionMetadata(
+            num_seqs=1,
+            seq_lens=torch.tensor([num_blocks * block_size], dtype=torch.int64),
+            query_start_loc=torch.tensor([0, rows], dtype=torch.int64),
+            block_size=block_size,
+            apply_causal_mask=False,
+            attention_mask_stacks=[torch.zeros(num_blocks, rows, block_size, dtype=dtype)],
+            active_block_indices=None,
+            aligned_query_lens=[rows],
+            padded_num_blocks=[num_blocks],
+            page_index_tables_cpu=[torch.zeros(num_blocks, INT32_ELEMS_PER_STICK, dtype=torch.int32)],
+        )
+
+    def record_fixed_variants(self, kv_cache: SpyrePagedKVCache, pairs) -> int:
+        """Compile the kernel variants of forwards whose ``(num_blocks, rows)`` the bucketer does not enumerate
+        (the draft row forward's static page span with the tree / extend row counts), so their first use is not in
+        a measured prompt. ``pairs``: iterable of ``(num_blocks, rows)``. Inputs are built exactly as the runtime
+        builds them (host tables converted per call, the impl's own staging buffers), so the recorded entry is the
+        one the runtime call takes. A failing pair is logged and compiles on first use. Returns the count recorded."""
+        q_staging, out_staging = self.staging_buffers(kv_cache[0].device)
+        done = 0
+        t0 = time.time()
+        for num_blocks, rows in sorted(set((int(n), int(r)) for n, r in pairs), reverse=True):
+            if rows < 1 or num_blocks < 1 or rows >= self.staging_rows:
+                continue
+            try:
+                md = self.fixed_variant_metadata(num_blocks, rows, self.block_size, self.model_dtype)
+                self.forward(q_staging, out_staging, kv_cache, md)
+                done += 1
+            except Exception:
+                logger.warning(
+                    "Fixed attention variant (num_blocks=%d, rows=%d) failed to record; it will compile on first "
+                    "use instead.",
+                    num_blocks,
+                    rows,
+                    exc_info=True,
+                )
+        logger.info("Recorded %d fixed attention variants in %.2fs.", done, time.time() - t0)
+        return done
 
 
 __all__ = [

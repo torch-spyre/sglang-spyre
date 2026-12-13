@@ -62,11 +62,14 @@ def _install_device_module_stubs(spyre_mod) -> None:
     d["_sglang_stubs_installed"] = True
 
 
-def _install_when_imported(target: str, module: str, func: str) -> None:
+def _install_when_imported(
+    target: str, module: str, func: str, ready_attr: str = "HfModelConfigParser"
+) -> None:
     """Call ``module.func()`` once ``target`` has finished importing.
 
     activate() runs while ``sglang.srt.*`` is mid-import, so it must not import
     SGLang itself; a meta-path finder wraps the target's loader instead.
+    ``ready_attr`` marks an already-imported target as fully initialised.
     """
     import importlib
     import importlib.abc
@@ -79,7 +82,7 @@ def _install_when_imported(target: str, module: str, func: str) -> None:
         mod = sys.modules[target]
         if getattr(mod, "_spyre_hooked", False):
             return
-        if hasattr(mod, "HfModelConfigParser"):
+        if hasattr(mod, ready_attr):
             mod._spyre_hooked = True
             run()
             return
@@ -138,8 +141,20 @@ def activate():
 
         # Probe: does torch_spyre import? That's enough to claim the platform —
         # device availability will be checked at init_backend() time.
+        # deterministic Spyre compiles (single-worker CP-SAT with a deterministic budget): env before torch_spyre
+        # is imported / workers are spawned, solver patch after (spyre_compile_guard; the STF P0 miscompile)
+        from sglang_spyre_backend import spyre_compile_guard
+
+        spyre_compile_guard.set_env_defaults()
         import torch
         import torch_spyre  # noqa: F401
+
+        try:
+            spyre_compile_guard.install()
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("Spyre compile guard skipped: %s", exc)
 
         # Install the CUDA-style Stream/Event/stream stubs on torch.spyre BEFORE
         # SGLang is imported. SGLang reads get_device_module(device).Event/.Stream
@@ -170,6 +185,36 @@ def activate():
             "sglang.srt.utils.hf_transformers.config",
             "sglang_spyre_backend.models",
             "install_config_hooks",
+        )
+
+        # --speculative-algorithm EAGLE_HARNESS (the eagle-harness plugin): its
+        # CUDA / Triton pieces get their Spyre forms as soon as the plugin has
+        # registered, in every process that loads sglang plugins.
+        _install_when_imported(
+            "eagle_harness.sglang.plugin",
+            "sglang_spyre_backend.eagle_harness_port",
+            "wrap_plugin_register",
+            ready_attr="register",
+        )
+
+        # --speculative-algorithm DFLASH with SPYRE_DFLASH=1 (dflash_worker): sglang's DFlashWorkerV2 with the
+        # Spyre DFlash2 drafter in place of its draft model runner.
+        _install_when_imported(
+            "sglang.srt.speculative.spec_info",
+            "sglang_spyre_backend.dflash_worker",
+            "install",
+            ready_attr="SpeculativeAlgorithm",
+        )
+
+        # TP collectives + spyreccl process groups. The scheduler builds its groups
+        # (scheduler.py -> bootstrap.init_parallel_runtime) before it imports
+        # model_runner, whose import is what runs init_backend(), so this must be
+        # installed as soon as bootstrap is imported.
+        _install_when_imported(
+            "sglang.srt.distributed.bootstrap",
+            "sglang_spyre_backend.distributed",
+            "install",
+            ready_attr="init_parallel_runtime",
         )
 
         return "sglang_spyre_backend.platform.SpyreSRTPlatform"

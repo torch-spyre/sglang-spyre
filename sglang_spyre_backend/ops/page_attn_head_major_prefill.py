@@ -22,6 +22,7 @@ every query row, so this kernel spends it instead: batched GQA over
 
 import torch
 
+from sglang_spyre_backend.attn_dynamic_kv import walk_operands
 from sglang_spyre_backend.ops.tile_loop import walk_tiles
 
 
@@ -41,6 +42,7 @@ def page_attn_head_major_prefill_kernel(
     logits_soft_cap=0.0,
     out=None,
     v_scale=None,
+    kv_dyn_range=None,
 ):
     """Online softmax attention over ``num_blocks`` pages of the unfolded cache.
 
@@ -52,6 +54,10 @@ def page_attn_head_major_prefill_kernel(
         mask_stack: [num_blocks, padded_query_len, block_size], tiled on dim 0.
         v_scale: float V scale of a float8 cache, None for a model-dtype one; the caller
             folds k_scale into ``scale``.
+        kv_dyn_range: ``(min, max)`` pages under SPYRE_ATTN_DYNAMIC_KV, else None. The page table and the
+            mask stack are then torch-spyre declared tensors (``.to("spyre", dynamic=...)``) at the real page
+            count, so ``num_blocks`` is ignored and the walk's trip count is their dim 0 (one binary per range,
+            bound at launch). See ``attn_dynamic_kv.walk_operands``.
     """
     num_queries_per_kv = num_heads // num_kv_heads
 
@@ -68,7 +74,8 @@ def page_attn_head_major_prefill_kernel(
 
     # Both walks tile tensor axes, so what an unrolled walk read per block arrives
     # stacked on dim 0.
-    operands = (page_index_table[:num_blocks], k_pages, v_pages, mask_stack[:num_blocks], q)
+    pages, masks = walk_operands(page_index_table, mask_stack, num_blocks, kv_dyn_range)
+    operands = (pages, k_pages, v_pages, masks, q)
     dims: tuple[int | None, ...] = (0, None, None, 0, None)
 
     def block_body(carry, tiles):

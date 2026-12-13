@@ -24,6 +24,7 @@ does not have (torch-spyre#4123).
 
 import torch
 
+from sglang_spyre_backend.attn_dynamic_kv import walk_operands
 from sglang_spyre_backend.ops.tile_loop import walk_tiles
 
 
@@ -45,6 +46,7 @@ def page_attn_head_major_decode_kernel(
     logits_soft_cap=0.0,
     out=None,
     v_scale=None,
+    kv_dyn_range=None,
 ):
     """Decode (Q=1) attention with the query groups folded into the row axis.
 
@@ -68,6 +70,7 @@ def page_attn_head_major_decode_kernel(
         out: buffer to store into, or None to return the result instead.
         v_scale: float V scale of a float8 cache, None for a model-dtype one; the caller
             folds k_scale into ``scale``.
+        kv_dyn_range: ``(min, max)`` pages under SPYRE_ATTN_DYNAMIC_KV (the prefill kernel's contract).
 
     Returns [padded_query_len, num_heads, head_size], or ``out``.
     """
@@ -122,11 +125,12 @@ def page_attn_head_major_decode_kernel(
             tile_output * rescale + torch.matmul(probs, v_page),
         ), None
 
+    pages, masks = walk_operands(page_index_table, mask_stack, num_blocks, kv_dyn_range)
     state_shape = (num_kv_heads, num_queries_per_kv, 1)
     state_kwargs = {"dtype": q.dtype, "device": q.device}
     (_, tile_sum, tile_output), _ = walk_tiles(
         block_body,
-        (page_index_table[:num_blocks], k_pages, v_pages, mask_stack[:num_blocks], q, kv_row_pool),
+        (pages, k_pages, v_pages, masks, q, kv_row_pool),
         dims=(0, None, None, 0, None, None),
         tile_size=1,
         init=(

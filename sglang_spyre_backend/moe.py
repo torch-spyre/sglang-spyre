@@ -354,7 +354,9 @@ def _moe_persistent_in_graph(
             tile_size=1,
             init=init,
         )
-    return result.squeeze(0)
+    # spyre-inference 3219d34 (torch-spyre#6062): at TP>1 an all-reduce of the
+    # squeeze(0) view kept only each rank's partial; the sum is a fresh buffer.
+    return result.sum(dim=0)
 
 
 def _gathered(layer: Any, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:

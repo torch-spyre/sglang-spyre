@@ -200,6 +200,9 @@ def install() -> None:
         Gemma4MoE.forward = _gemma4_moe_forward
     except ImportError:
         logger.debug("SGLang has no gemma4_causal; skipping the gemma-4 MoE adaptation")
+    from sglang_spyre_backend import qwen3_5
+
+    qwen3_5.install()
     _INSTALLED = True
 
 
@@ -224,9 +227,14 @@ def _patch_config_parse() -> None:
 
         AutoConfig.from_pretrained = from_pretrained
         try:
-            return original_parse(self, model, trust_remote_code, revision, **kwargs)
+            config = original_parse(self, model, trust_remote_code, revision, **kwargs)
         finally:
             AutoConfig.from_pretrained = real_from_pretrained
+        # Applied to the parsed result: SGLang 0.5.23 loads hybrid configs
+        # (qwen3_5) through _try_load_raw_mamba_config, not AutoConfig.
+        from sglang_spyre_backend.qwen3_5 import force_text_only
+
+        return force_text_only(config)
 
     parser_cls.parse = parse
     parser_cls._spyre_patched = True
@@ -234,6 +242,12 @@ def _patch_config_parse() -> None:
 
 def post_load(model: torch.nn.Module) -> None:
     """Load-time adaptations that need the loaded weights (upstream load fix-ups)."""
+    from sglang_spyre_backend import qwen3_5
+
+    if qwen3_5.is_qwen3_5(model):
+        # Host-side GDN params and the regrouped attention projections, before
+        # the weights are transposed and moved; the RoPE cache goes to Spyre.
+        qwen3_5.post_load(model, device=torch.device("spyre"), dtype=torch.float16)
     body = getattr(model, "model", None)
     layers = getattr(body, "layers", None) if body is not None else None
     if layers is not None and type(model).__name__ == GEMMA4_TEXT_BACKBONE:
