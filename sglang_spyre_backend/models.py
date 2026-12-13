@@ -38,6 +38,7 @@ it needs no change.
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 from typing import Any
 
@@ -151,6 +152,10 @@ def configure_gemma4_moe_layers(layers) -> int:
                 activation="gelu_tanh",
                 routing="full_softmax",
                 prepare_down_weight=partial(_fold_gemma4_expert_scale, scale=moe.per_expert_scale),
+                # spyre-inference #1632: four experts per trip for 128..512-token batches
+                # (at 1,024 tokens four are slower than one at TP 4 shapes).
+                expert_group=4,
+                expert_group_tokens=(128, 512),
             ),
             top_k=moe.topk.topk_config.top_k,
         )
@@ -173,6 +178,16 @@ def _gemma4_moe_forward(self, hidden_states: torch.Tensor, router_logits: torch.
     from sglang_spyre_backend.opaque import LayerName
 
     num_tokens, hidden_dim = hidden_states.shape
+    if (
+        torch.compiler.is_compiling()
+        and num_tokens % self.experts.spyre_moe_stick == 0
+        and os.environ.get("SPYRE_MOE_IN_GRAPH", "1") == "1"
+    ):
+        # spyre-inference SpyreMoERunner / apply_monolithic: a stick-aligned batch traces the
+        # experts into the block graph (grouped loop, #1630/#1632); other batches stay opaque (#1175).
+        from sglang_spyre_backend.moe import spyre_moe_forward_in_graph
+
+        return spyre_moe_forward_in_graph(self.experts, hidden_states, router_logits).view(num_tokens, hidden_dim)
     out = torch.ops.sglang_spyre.moe_forward(
         hidden_states, router_logits, LayerName(self._spyre_moe_key)
     )

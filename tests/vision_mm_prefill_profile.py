@@ -31,12 +31,13 @@ def main():
     model, ref_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
     n_text = int(os.environ.get("MM_TEXT_TOKENS", "8192"))
-    os.environ["SPYRE_TORCH_PROF"] = f"{out}:{os.environ.get('PROF_SKIP', '17')}:{os.environ.get('PROF_COUNT', '17')}"
-    os.environ["SPYRE_TORCH_PROF_MODE"] = "extend"
+    if os.environ.get("PROF_COUNT", "17") != "0":
+        os.environ["SPYRE_TORCH_PROF"] = f"{out}:{os.environ.get('PROF_SKIP', '17')}:{os.environ.get('PROF_COUNT', '17')}"
+        os.environ["SPYRE_TORCH_PROF_MODE"] = "extend"
     engine = sgl.Engine(
         model_path=model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
         context_length=32768, max_total_tokens=65536, max_running_requests=4, chunked_prefill_size=512,
-        disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level="warning",
+        disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level=os.environ.get("MMPROF_LOGLEVEL", "warning"),
     )
     from transformers import AutoTokenizer
 
@@ -47,12 +48,23 @@ def main():
     img = os.path.join(out, "random_2048.png")
     Image.fromarray(np.random.RandomState(0).randint(0, 255, (2048, 2048, 3), dtype=np.uint8)).save(img)
     res = []
-    for rep in range(2):
+    import subprocess
+
+    spy = None
+    for rep in range(int(os.environ.get("MMPROF_REPS", "2"))):
+        if rep == 1 and os.environ.get("MMPROF_PYSPY"):
+            # sample the TP0 scheduler for the whole warm request (where the non-forward time goes)
+            pid = subprocess.run(["pgrep", "-f", "sglang::scheduler_TP0"], capture_output=True, text=True).stdout.split()
+            pid = [p for p in pid if os.getpgid(int(p)) == os.getpgid(0)] or pid
+            spy = subprocess.Popen([os.environ["MMPROF_PYSPY"], "record", "-p", pid[0], "-d", "60", "-r", "50",
+                                    "-f", "raw", "-o", os.path.join(out, "pyspy_tp0.txt")])
         t0 = time.time()
         o = engine.generate(prompt=prompt, image_data=[img], sampling_params={"max_new_tokens": 8, "temperature": 0.0,
                                                                               "ignore_eos": True})
         res.append(dict(rep=rep, seconds=time.time() - t0, prompt_tokens=o["meta_info"]["prompt_tokens"]))
         print("MMPROF", json.dumps(res[-1]), flush=True)
+    if spy is not None:
+        spy.wait()
     engine.shutdown()
     print("MMPROF_DONE", json.dumps(res))
 
