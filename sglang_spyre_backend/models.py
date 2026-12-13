@@ -194,6 +194,53 @@ def _gemma4_moe_forward(self, hidden_states: torch.Tensor, router_logits: torch.
     return out.view(num_tokens, hidden_dim)
 
 
+def _gemma4_next_stream_one_allreduce(self, hidden_states, residual, per_layer_input, forward_batch):
+    """``Gemma4DecoderLayer._next_stream`` with the dense-MLP and MoE partials reduced together.
+
+    spyre-inference #1305 (``_fused_ffn_forward``): each part feeds its own RMSNorm, so they cannot
+    be summed first, but one all-reduce of the two stacked replaces two. Same math as SGLang's
+    unfused path otherwise; layers with PLE or without the MoE block keep SGLang's forward.
+    """
+    from sglang.srt.layers.layer_boundary import SumGroup
+
+    if not self.enable_moe_block or getattr(self, "has_ple", False) or not _one_allreduce_applies():
+        return self._sglang_next_stream(hidden_states, residual, per_layer_input, forward_batch)
+    mlp_part = self.mlp(hidden_states)
+    router_logits = self.router(residual)
+    moe_part = self.moe(self.pre_feedforward_layernorm_2(residual), router_logits)
+    mlp_out, moe_out = self.ffn_boundary.sum_part(
+        torch.stack((mlp_part, moe_part)), forward_batch, SumGroup.TP
+    ).unbind(0)
+    hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
+    hidden_states = self.post_feedforward_layernorm(hidden_states) + residual
+    return hidden_states * self.layer_scalar
+
+
+_ONE_ALLREDUCE: list = []
+
+
+def _one_allreduce_applies() -> bool:
+    """Cached (decided once per process, outside the traced blocks' concern): TP > 1 and the MoE output owes exactly the dense MLP's TP sum: no EP, MoE-TP = TP, and the
+    experts did not already sum it (then stacking would sum it twice)."""
+    if _ONE_ALLREDUCE:
+        return _ONE_ALLREDUCE[0]
+    if os.environ.get("SPYRE_GEMMA4_ONE_ALLREDUCE", "1") != "1":
+        _ONE_ALLREDUCE.append(False)
+        return False
+    from sglang.srt.layers.moe.utils import post_experts_output_is_complete
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    _ONE_ALLREDUCE.append(
+        p.tp_size > 1
+        and p.moe_ep_size == 1
+        and p.moe_tp_size == p.tp_size
+        and not post_experts_output_is_complete(is_tp_path=True)
+    )
+    logger.info("Spyre gemma-4: dense-MLP + MoE outputs in one all-reduce: %s", _ONE_ALLREDUCE[0])
+    return _ONE_ALLREDUCE[0]
+
+
 _INSTALLED = False
 
 
@@ -227,6 +274,10 @@ def install() -> None:
 
         Gemma4MoE._sglang_forward = Gemma4MoE.forward
         Gemma4MoE.forward = _gemma4_moe_forward
+        from sglang.srt.models.gemma4_causal import Gemma4DecoderLayer
+
+        Gemma4DecoderLayer._sglang_next_stream = Gemma4DecoderLayer._next_stream
+        Gemma4DecoderLayer._next_stream = _gemma4_next_stream_one_allreduce
     except ImportError:
         logger.debug("SGLang has no gemma4_causal; skipping the gemma-4 MoE adaptation")
     from sglang_spyre_backend import qwen3_5
@@ -307,6 +358,7 @@ def post_load(model: torch.nn.Module) -> None:
                 "gemma-4 MoE checkpoint, but no decoder layer exposes `moe`: SGLang has "
                 "moved it; update configure_gemma4_moe_layers."
             )
+        _one_allreduce_applies()  # decide before the blocks are traced
         if os.environ.get("SPYRE_MOE_IN_GRAPH", "1") == "1":
             # The in-graph expert loop is a for_each_tile scan whose while_loop lowering reads the
             # loop index with .item(); the block graphs compile without fullgraph, which then needs
