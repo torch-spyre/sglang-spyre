@@ -81,6 +81,12 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         if getattr(server_args, "dtype", "auto") == "auto":
             server_args.dtype = "float16"
 
+        # BERT-family pooling models (encoder.py): whole prompts, no KV cache.
+        if getattr(server_args, "is_embedding", False):
+            from sglang_spyre_backend.encoder import apply_encoder_server_defaults
+
+            apply_encoder_server_defaults(server_args)
+
         # The synchronized paged backend is the production-comparable path.
         if getattr(server_args, "attention_backend", None) is None:
             server_args.attention_backend = "spyre_paged"
