@@ -516,7 +516,9 @@ class SpyreEncoder:
 
         args = runner.server_args
         rows = getattr(cfg, "max_position_embeddings", None)
-        self.max_model_len = int(runner.model_config.context_len)
+        # The longest prompt SGLang admits (TpModelWorker max_req_input_len): upstream's
+        # max_model_len, from which the length ladder derives.
+        self.max_model_len = max(1, int(runner.model_config.context_len) - _SGLANG_INPUT_RESERVE)
         if isinstance(rows, int):
             # cap_max_model_len_for_position_offset: never index past the position table.
             self.max_model_len = min(self.max_model_len, rows - self.position_offset)
@@ -982,6 +984,9 @@ def register_roberta_aliases() -> None:
 
     ModelRegistry.models.setdefault("RobertaModel", XLMRobertaModel)
     ModelRegistry.models.setdefault("RobertaForSequenceClassification", XLMRobertaForSequenceClassification)
+    # sentence-transformers/all-roberta-large-v1 declares RobertaForMaskedLM but ships the bare
+    # encoder (no roberta. prefix, no lm_head); vLLM's pooling runner serves its base model too.
+    ModelRegistry.models.setdefault("RobertaForMaskedLM", XLMRobertaModel)
 
 
 __all__ = [
