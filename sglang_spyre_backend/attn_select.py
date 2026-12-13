@@ -5,8 +5,8 @@ torch-spyre whose ``for_each_tile`` runs over a dynamic tile count (torch-spyre#
 torch-spyre >= 57f6bd95, the RPM bundle of spyre-inference 51cf3c5). Older torch-spyre builds (cab4721d, the
 pre-2026-12 pods) run the previous port, kept verbatim under ``_attn_legacy/``.
 
-``SPYRE_ATTN_IMPL``: ``port`` | ``legacy`` | ``auto`` (default: ``port`` if torch-spyre has dynamic for_each_tile,
-else ``legacy``). The choice is made once per process, at the first import of a gated module, and the legacy files
+``SPYRE_ATTN_IMPL``: ``port`` | ``legacy`` | ``auto`` (default: ``port`` on torch-spyre >= 57f6bd95 (dev765), else
+``legacy``). The choice is made once per process, at the first import of a gated module, and the legacy files
 are then loaded under the canonical module names (``sglang_spyre_backend.attention`` etc.), so every importer sees
 one consistent implementation. Modules outside the gate (eagle_harness_port, opaque, tests) branch on
 :func:`legacy`.
@@ -41,8 +41,31 @@ GATED = {
 _choice: list = []  # [bool legacy], set once
 
 
-def torch_spyre_has_dynamic_tiles() -> bool:
-    """torch-spyre#6066 (dynamic for_each_tile ranges): what the 3e880fc port's bucketer requires."""
+# torch-spyre 57f6bd95 (spyre-inference 51cf3c5's pin) is 0.6.0.dev765 on master; cab4721d (the pre-2026-12
+# pods) is 0.6.0.dev505. The 3e880fc port was validated from dev765 on (finish/perf, pf/pf3).
+PORT_MIN_TORCH_SPYRE_DEV = 765
+
+
+def torch_spyre_dev_number():
+    """The ``.devN`` of the installed torch-spyre's version, or None (not installed / not a dev build)."""
+    import re
+    from importlib.metadata import PackageNotFoundError, version
+
+    for name in ("torch_spyre", "torch-spyre"):
+        try:
+            m = re.search(r"\.dev(\d+)", version(name))
+        except PackageNotFoundError:
+            continue
+        return int(m.group(1)) if m else None
+    return None
+
+
+def torch_spyre_runs_port() -> bool:
+    """Whether the installed torch-spyre is new enough for the 3e880fc port (>= 57f6bd95, dev765). The bucketer's
+    own ``pass_utils.declared_dims`` probe is not enough: cab4721d (dev505) already has that symbol."""
+    dev = torch_spyre_dev_number()
+    if dev is not None:
+        return dev >= PORT_MIN_TORCH_SPYRE_DEV
     try:
         from torch_spyre._inductor import pass_utils
     except Exception:  # no torch-spyre: neither path can reach a card; keep the default port
@@ -56,7 +79,7 @@ def legacy() -> bool:
         mode = os.environ.get(ENV, "auto").strip().lower() or "auto"
         if mode not in ("auto", "port", "legacy"):
             raise ValueError(f"{ENV}={mode!r}: expected port, legacy or auto")
-        _choice.append(mode == "legacy" or (mode == "auto" and not torch_spyre_has_dynamic_tiles()))
+        _choice.append(mode == "legacy" or (mode == "auto" and not torch_spyre_runs_port()))
     return _choice[0]
 
 
