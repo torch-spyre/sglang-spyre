@@ -1,0 +1,49 @@
+#!/bin/bash
+# pinguard.sh <cards csv> <cmd...>: run cmd pinned to the locked cards and watch it (RULES.md 2026-12-13).
+# torch-spyre opens /dev/vfio/<group> only briefly and keeps an anon_inode:[vfio-device] fd (fdinfo does not name the
+# device), so ownership is read from sysfs (/sys/bus/pci/devices/<bdf>/enable, 1 = held): the locked cards must read 0
+# before and 1 once the run holds a device; cmd's tree holds at most one device fd per card, and any /dev/vfio/<group> fd it holds belongs to those cards
+# (card index = sorted PCIDEVICE_IBM_COM_AIU_PF address, as torch-spyre maps SPYRE_DEVICES). A violation SIGKILLs cmd.
+CARDS=$1; shift
+export SPYRE_DEVICES=$CARDS
+# Subset-card job recipe (finish/vision 8c31796, upstream parallel.py job_env): AIU_WORLD_SIZE = the card count and a
+# spyre-comms session dir of its own.
+export AIU_WORLD_SIZE=$(echo $CARDS | tr ',' '\n' | wc -l)
+export SPYRE_COMMS_SESSION_DIR=${SPYRE_COMMS_SESSION_DIR:-ibm.spyrecomms.$(id -u).pinguard-$$-cards-${CARDS//,/-}}
+echo "PINGUARD job: SPYRE_DEVICES=$SPYRE_DEVICES AIU_WORLD_SIZE=$AIU_WORLD_SIZE SPYRE_COMMS_SESSION_DIR=$SPYRE_COMMS_SESSION_DIR"
+N=$(echo $CARDS | tr ',' '\n' | wc -l)
+ADDRS=$(echo "$PCIDEVICE_IBM_COM_AIU_PF" | tr ',' '\n' | sort)
+ALLOW=""; for c in ${CARDS//,/ }; do a=$(echo "$ADDRS" | sed -n "$((c+1))p"); ALLOW="$ALLOW $(basename $(readlink /sys/bus/pci/devices/$a/iommu_group))"; done
+# RULES.md: card ownership = /sys/bus/pci/devices/<bdf>/enable (1 = held). The locked cards must read 0 before.
+en() { cat /sys/bus/pci/devices/$(echo "$ADDRS" | sed -n "$(($1+1))p")/enable 2>/dev/null; }
+BEFORE=""; for c in 0 1 2 3; do BEFORE="$BEFORE $(en $c)"; done
+for c in ${CARDS//,/ }; do [ "$(en $c)" = 0 ] || { echo "PINGUARD REFUSED: card $c enable=$(en $c) before launch (held)"; exit 8; }; done
+"$@" &
+P=$!
+ok=0
+tree() { local q=$1; echo $q; for c in $(pgrep -P $q); do tree $c; done; }
+die() { echo "PINGUARD VIOLATION: $1 -> killing"; for q in $(tree $P); do kill -9 $q 2>/dev/null; done; exit 9; }
+while kill -0 $P 2>/dev/null; do
+  total=0
+  for q in $(tree $P); do
+    links=$(for f in /proc/$q/fd/*; do readlink $f; done 2>/dev/null)
+    for g in $(echo "$links" | grep -oE '^/dev/vfio/[0-9]+$' | xargs -n1 basename 2>/dev/null); do
+      case " $ALLOW " in *" $g "*) ;; *) die "pid $q holds vfio group $g, allowed:$ALLOW";; esac
+    done
+    d=$(echo "$links" | grep -c 'vfio-device')
+    # (no /proc/<pid>/environ check: setproctitle overwrites it in SGLang ranks; the ranks print their card instead)
+    total=$((total + d))
+  done
+  [ $total -gt $N ] && die "$total vfio device fds for $N locked card(s)"
+  if [ $ok = 0 ] && [ $total -gt 0 ]; then
+    AFTER=""; for c in 0 1 2 3; do AFTER="$AFTER $(en $c)"; done
+    for c in ${CARDS//,/ }; do [ "$(en $c)" = 1 ] || die "card $c enable=$(en $c) while this run holds a device"; done
+    echo "PINGUARD enable before:$BEFORE after:$AFTER (cards 0-3; locked $CARDS)"
+    for c in 0 1 2 3; do case ",$CARDS," in *",$c,"*) continue;; esac
+      b=$(echo $BEFORE | cut -d' ' -f$((c+1))); a=$(echo $AFTER | cut -d' ' -f$((c+1)))
+      [ "$b" = 0 ] && [ "$a" = 1 ] && echo "PINGUARD WARN: unlocked card $c flipped 0->1 during launch (check its owner)"; done
+  fi
+  if [ $ok = 0 ] && [ $total -gt 0 ]; then echo "PINGUARD ok: $total vfio device fd(s), SPYRE_DEVICES=$CARDS (groups$ALLOW)"; ok=1; fi
+  sleep 10
+done
+wait $P
