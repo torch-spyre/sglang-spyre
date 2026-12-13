@@ -56,7 +56,9 @@ def _find(model, *paths):
 
 
 def _text_body(model):
-    return _find(model, "model", "language_model", "transformer")
+    # "language_model.model": a Llava-style multimodal model (Mistral3) nests a whole
+    # ForCausalLM, whose body is one level down.
+    return _find(model, "model", "language_model.model", "language_model", "transformer")
 
 
 def default_token_buckets(max_num_batched_tokens: int, max_num_seqs: int) -> list[int]:

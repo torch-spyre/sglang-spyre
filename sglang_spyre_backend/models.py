@@ -218,8 +218,10 @@ def install() -> None:
 
     qwen3_5.install()
     from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+    from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
 
     vision_gemma4.install()
+    vision_mistral3.install()
     _INSTALLED = True
 
 
@@ -272,9 +274,11 @@ def post_load(model: torch.nn.Module) -> None:
     body = getattr(model, "model", None)
     layers = getattr(body, "layers", None) if body is not None else None
     from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+    from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
 
     # The multimodal model's text half: ``model.model`` aliases its ``language_model``.
     vision_gemma4.post_load(model)
+    vision_mistral3.post_load(model)
     if layers is not None and type(model).__name__ in (GEMMA4_TEXT_BACKBONE, GEMMA4_MULTIMODAL):
         is_moe = getattr(getattr(model.config, "text_config", model.config), "enable_moe_block", False)
         if not configure_gemma4_moe_layers(layers) and is_moe:

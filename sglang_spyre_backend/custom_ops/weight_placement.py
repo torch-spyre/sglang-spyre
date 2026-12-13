@@ -155,6 +155,9 @@ def move_model_to_spyre(model: nn.Module) -> None:
                 n_skipped_quant += 1
 
     lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        # Llava-style multimodal (Mistral3): the head belongs to the nested ForCausalLM.
+        lm_head = getattr(getattr(model, "language_model", None), "lm_head", None)
     # An EAGLE-4 draft reads its LM head only through the candidate head's row gather
     # (eagle_harness_port.spyre_shard_candidates), never as a full projection.
     if getattr(model, "efficient_lm_head", None) is not None:
