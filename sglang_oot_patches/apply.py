@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Apply the SGLang 0.5.21 compatibility patches needed by the Spyre backend.
+"""Apply the SGLang 0.5.23 compatibility patches needed by the Spyre backend.
 
-SGLang 0.5.21 already handles OOT device admission, CPU-safe host-cache
+(Anchors re-taken from 0.5.23, 2026-12; the patch set is the one written for 0.5.21.)
+SGLang 0.5.23 already handles OOT device admission, CPU-safe host-cache
 imports, native RoPE fallback, a lazy ``decode_jpeg`` import and an idempotent
 ``qwen3_asr`` config registration, so the 0.5.18 patches for the last two are
 gone. Its global ``support_triton`` helper still treats unknown attention
@@ -103,8 +104,16 @@ PATCHES = [
     # (relative path, old, new)
     (
         "utils/common.py",
-        'return backend not in ["torch_native", "intel_amx"]',
-        'return backend not in ["torch_native", "intel_amx", "spyre", "spyre_paged"]',
+        """    return current_platform.capabilities.supports_triton and backend not in [
+        "torch_native",
+        "intel_amx",
+    ]""",
+        """    return current_platform.capabilities.supports_triton and backend not in [
+        "torch_native",
+        "intel_amx",
+        "spyre",
+        "spyre_paged",
+    ]""",
     ),
     (
         "configs/utils.py",
@@ -121,14 +130,16 @@ PATCHES = [
     ),
     (
         "arg_groups/model_hook.py",
-        """            "intel_amx",
+        """            "intel_xpu",
+            "intel_amx",
             "aiter",
         )
         assert (
             prefill_backend in accepted_backends and decode_backend in accepted_backends
         ), (
             "Gemma4 only supports""",
-        """            "intel_amx",
+        """            "intel_xpu",
+            "intel_amx",
             "aiter",
             "spyre",
             "spyre_paged",
@@ -160,7 +171,7 @@ def main() -> int:
             continue
         if old not in src:
             raise RuntimeError(
-                f"{rel}: patch anchor not found; expected sglang==0.5.21"
+                f"{rel}: patch anchor not found; expected sglang==0.5.23"
             )
         with open(path, "w") as f:
             f.write(src.replace(old, new, 1))

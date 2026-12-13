@@ -1,6 +1,6 @@
-# SGLang 0.5.21 compatibility patch
+# SGLang 0.5.23 compatibility patch
 
-SGLang 0.5.21 supports out-of-tree devices, but compatibility gaps
+SGLang 0.5.23 supports (anchors re-taken from 0.5.23; the patch set was written for 0.5.21) out-of-tree devices, but compatibility gaps
 remain for a text-only Spyre environment:
 
 - `support_triton()` treats every custom attention backend as Triton-capable.

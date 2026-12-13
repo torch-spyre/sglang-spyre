@@ -18,19 +18,27 @@ The exact machine-readable baseline is in [`compatibility.toml`](compatibility.t
 
 | Component | Pin |
 |---|---|
-| spyre-inference source | `0ccdbf6ac2da7faacf98db93464b274fb8f40126` (main, 2026-10-30) |
-| torch-spyre | `64870622fc39cda7e344a271decb901e7088c6c6` |
-| vLLM (spyre-inference's reference leg) | `0.32.0` (`5df63a7203cdb9328d824a27b682e77c7b9928be`) |
-| PyTorch | `2.13.0` |
-| Transformers | `5.16.1` |
-| SGLang | `0.5.21` (`e00930c5489053f26d86b179cee0d087f846acbb`) |
-| Spyre system RPMs | bundle `main_nightly_2026_10_27`, [`spyre-rpms.lock`](spyre-rpms.lock) |
+| spyre-inference reference | `4a7d21df4627eca90b7e4e57a596d3ea82d61119` (main, 2026-11-16, #1594; the Spyre pods' checkout) |
+| torch-spyre | `cab4721d4a3ff111338cc3edce0d495edb979012` |
+| vLLM (spyre-inference's reference leg) | `0.33.0` (`4ba787ec9959e566d3b587a796dff07673324da5`) |
+| PyTorch / torchvision | `2.14.1` (CPU build) / `0.29.1` |
+| Transformers / tokenizers | `5.23.0` / `0.23.2` |
+| SGLang | `0.5.23` (`297e54fd105e974cdf401e5b4d20253a22c16f90`), installed `--no-deps` |
+| Spyre system RPMs | bundle `main_snap_2026_11_11_09`, [`spyre-rpms.lock`](spyre-rpms.lock) |
+| Python | 3.12 |
 
-These pins match spyre-inference's dependency set. SGLang 0.5.21 is the newest
-release that fits it: 0.5.22 and 0.5.23 require torch 2.14.1 and
-transformers 5.19.0, outside spyre-inference's `torch==2.13.0` and
-`transformers<5.17` pins. `spyre-rpms.lock` is spyre-inference's generated
-lock for the same bundle and passes its `scripts/lock_spyre_rpms.py --verify`.
+These are the versions the Spyre dev pods run (read from the venv's pip metadata).
+spyre-inference pins torch 2.14.1 and caps transformers below 5.17; SGLang 0.5.23
+pins transformers 5.19.0. This backend runs transformers 5.23.0 through the
+`[tool.uv] override-dependencies` in `pyproject.toml`, and SGLang is installed with
+`--no-deps` because its CUDA-side torch pins conflict with the CPU torch build.
+`spyre-rpms.lock` is spyre-inference's generated lock for the same bundle, copied
+from the reference revision.
+
+Latest spyre-inference upstream is `dd9d5d1` (2026-12-12). Since `9c00d2b`
+(2026-12-03) it needs the RPM bundle `main_snap_2026_12_0x`; the pods' image
+(2026-11-23, 2.0.0_rc RPMs) does not have it, so the reference stays at `4a7d21d`
+until the RPMs are updated.
 
 ## Supported models
 
