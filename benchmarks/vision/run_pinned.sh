@@ -14,7 +14,11 @@ export PYTHONPATH=$W/src:$PYTHONPATH
 unset SPYRE_KERNEL_CACHE
 want=$(for c in ${CARDS//,/ }; do v=AIU_WORLD_RANK_$c; echo ${!v}; done | sort -u | tr '\n' ' ')
 sysfs() { for c in 0 1 2 3; do v=AIU_WORLD_RANK_$c; echo -n "${!v}=$(cat /sys/bus/pci/devices/${!v}/enable) "; done; }
-[ -e /home/galbloch/sgl-tp/QUIET_PF3 ] && [ "$(hostname)" = galbloch-spyre-dev-pf ] && { echo "QUIET_PF3 set: not starting"; exit 8; }
+# pf shares a node with perf's pf3: wait out a QUIET window (PLAN.md) before starting anything.
+if [ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ]; then
+  for i in $(seq ${QUIET_WAIT_POLLS:-240}); do [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || break; [ $i = 1 ] && echo "QUIET_PF3 set: waiting"; sleep 30; done
+  [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] && { echo "QUIET_PF3 still set: not starting"; exit 8; }
+fi
 avail=$(free -g | awk '/Mem:/{print $7}'); [ "$avail" -ge 300 ] || { echo "LOW HOST MEMORY ($avail GB)"; exit 4; }
 fd=10; for c in $(echo ${CARDS//,/ } | tr ' ' '\n' | sort -n); do eval "exec $fd>/tmp/spyre-card$c.lock"; flock -n $fd || { echo "card$c lock busy"; exit 3; }; fd=$((fd+1)); done
 for b in $want; do [ "$(cat /sys/bus/pci/devices/$b/enable)" = 0 ] || { echo "card $b already held"; exit 7; }; done
