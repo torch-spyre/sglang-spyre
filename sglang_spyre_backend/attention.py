@@ -9,7 +9,8 @@ The device kernels are ported verbatim in :mod:`sglang_spyre_backend.ops` and
 driven by :mod:`sglang_spyre_backend.spyre_attention`; this module only turns
 SGLang's ``ForwardBatch`` into the four tensors spyre-inference's builder reads
 (query start offsets, sequence lengths, the page table and the slot mapping).
-Baseline: spyre-inference 0ccdbf6 (2026-10-30).
+Baseline: spyre-inference 3e880fc (2026-12-09): one batched decode kernel for every
+decode batch, dynamic page / chunk counts, shared-slot decode.
 
 Layers are grouped as spyre-inference groups them (#874, #960, #1317): one
 metadata builder per distinct (sliding window, KV heads, head size, query
@@ -33,8 +34,8 @@ from sglang_spyre_backend.spyre_attention import (
     GroupSpec,
     SeqBatch,
     SpyreAttentionMetadata,
+    SpyreAttentionImpl,
     SpyreAttentionMetadataBuilder,
-    SpyreHeadMajorAttention,
     SpyrePagedKVCache,
 )
 
@@ -64,7 +65,6 @@ class _BucketerConfig:
     max_model_len: int
     max_num_batched_tokens: int
     max_num_seqs: int
-    min_num_kv_heads: int
     # Query lengths recorded besides the defaults: the speculative verify width.
     extra_query_buckets: tuple = ()
 
@@ -109,11 +109,6 @@ class SpyreAttentionBackend(AttentionBackend):
 
     def __init__(self, model_runner):
         super().__init__()
-        if envs.SPYRE_ATTN_KV_LAYOUT != "head_major":
-            raise NotImplementedError(
-                "The SGLang Spyre backend ports only the head-major KV layout, "
-                "spyre-inference's default; unset SPYRE_ATTN_KV_LAYOUT."
-            )
         self.model_runner = model_runner
         self.device = torch.device("spyre")
         self.model_dtype = torch.float16
@@ -158,7 +153,7 @@ class SpyreAttentionBackend(AttentionBackend):
         if hasattr(full_pool, "spyre_attention_backend"):
             full_pool.spyre_attention_backend = self
         self._groups: dict[GroupSpec, SpyreAttentionMetadataBuilder] = {}
-        self._impls: dict[int, SpyreHeadMajorAttention] = {}
+        self._impls: dict[int, SpyreAttentionImpl] = {}
         self._layer_groups: dict[int, GroupSpec] = {}
         self._kv_caches: dict[int, SpyrePagedKVCache] = {}
         self._metadata: dict[GroupSpec, SpyreAttentionMetadata] = {}
@@ -341,7 +336,6 @@ class SpyreAttentionBackend(AttentionBackend):
                     max_model_len=self._max_model_len,
                     max_num_batched_tokens=self.max_num_batched_tokens,
                     max_num_seqs=self.max_num_seqs,
-                    min_num_kv_heads=spec.num_kv_heads,
                     extra_query_buckets=tuple(
                         sorted(set(getattr(self, "verify_query_lens", ()))
                                | ({self.verify_query_len} if self.verify_query_len > 1 else set())
@@ -349,15 +343,18 @@ class SpyreAttentionBackend(AttentionBackend):
                     ),
                 ),
                 self.model_dtype,
+                # The shared-slot kernels need fewer block slots than the cache has pages
+                # (torch-spyre#4033); upstream passes cache_config.num_gpu_blocks.
+                kv_pages=self.num_pages,
             )
         self._layer_groups[layer.layer_id] = spec
         return spec
 
-    def _impl_of(self, layer: RadixAttention) -> SpyreHeadMajorAttention:
+    def _impl_of(self, layer: RadixAttention) -> SpyreAttentionImpl:
         impl = self._impls.get(layer.layer_id)
         if impl is None:
             spec = self._group_of(layer)
-            impl = SpyreHeadMajorAttention(
+            impl = SpyreAttentionImpl(
                 num_heads=spec.num_heads,
                 num_kv_heads=spec.num_kv_heads,
                 head_size=spec.head_size,
@@ -367,7 +364,7 @@ class SpyreAttentionBackend(AttentionBackend):
                 logits_soft_cap=float(getattr(layer, "logit_cap", 0.0) or 0.0),
                 model_dtype=self.model_dtype,
             )
-            self._kv_caches[layer.layer_id] = SpyreHeadMajorAttention.allocate_pages(
+            self._kv_caches[layer.layer_id] = SpyreAttentionImpl.allocate_pages(
                 self.num_pages,
                 spec.num_kv_heads,
                 self.block_size,
@@ -380,8 +377,9 @@ class SpyreAttentionBackend(AttentionBackend):
             self._maybe_record(layer, impl, spec)
         return impl
 
-    def _maybe_record(self, layer, impl: SpyreHeadMajorAttention, spec: GroupSpec) -> None:
-        """Record every attention variant of a group once, at its first layer (#707, #1381)."""
+    def _maybe_record(self, layer, impl: SpyreAttentionImpl, spec: GroupSpec) -> None:
+        """Record every attention variant of a group once, at its first layer (#707, #1381;
+        spyre-inference 3e880fc ``v1/attention/warmup.py`` keys on builder, graph_key, causality)."""
         if not envs.SPYRE_ATTN_RECORD:
             return
         key = (spec, impl.graph_key())

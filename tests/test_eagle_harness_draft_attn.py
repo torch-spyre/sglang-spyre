@@ -218,7 +218,7 @@ import sys, torch
 src = open(sys.argv[1]).read()
 ns = {"torch": torch}
 exec(src, ns)
-widx, write = ns["draft_write_index"], ns["reshape_and_cache_head_major_kernel"]
+widx, write = ns["draft_write_index"], ns["reshape_and_cache_kernel"]
 graphs = []
 def backend(gm, example_inputs):
     graphs.append(gm)
@@ -264,11 +264,11 @@ def test_traced_draft_write_compiles_with_an_in_graph_int32_index(tmp_path):
     import inspect
     import subprocess
 
-    from sglang_spyre_backend.ops.reshape_and_cache_head_major import quantize_kv, reshape_and_cache_head_major_kernel
+    from sglang_spyre_backend.ops.reshape_and_cache import quantize_kv, reshape_and_cache_kernel
 
     src = tmp_path / "write.py"
     src.write_text("\n\n".join(inspect.getsource(f) for f in (
-        quantize_kv, reshape_and_cache_head_major_kernel, port.draft_write_index)))
+        quantize_kv, reshape_and_cache_kernel, port.draft_write_index)))
     script = tmp_path / "check.py"
     script.write_text(COMPILED_WRITE_CHECK)
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}
@@ -288,8 +288,10 @@ def test_span_trim_walks_fewer_pages_with_the_same_outputs(window, monkeypatch):
         monkeypatch.setenv(port.DRAFT_SPAN_TRIM_ENV, "1")
         s = _setup(window=window)
         got, mds = _round(s, 5)
-    fixed = [md.padded_num_blocks[0] for md in ref_mds]
-    trimmed = [md.padded_num_blocks[0] for md in mds]
+    # The pages each row forward walks (its mask stack; spyre-inference 3e880fc counts the walk
+    # off active_block_indices, so padded_num_blocks is unset on these metadata).
+    fixed = [md.attention_mask_stacks[0].shape[0] for md in ref_mds]
+    trimmed = [md.attention_mask_stacks[0].shape[0] for md in mds]
     assert all(t <= f for t, f in zip(trimmed, fixed))
     if window == 400:  # the context is shorter than the window: the static span is mostly masked pages
         assert max(trimmed) < min(fixed), (trimmed, fixed)

@@ -12,21 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Paged attention over a head-major KV cache for a query wider than one token.
+"""Per-sequence paged attention over a head-major KV cache.
 
-``page_attn_head_major_decode`` buys LX page residency by shaping the gather and the query
-around the folded cache. Past one query token the page transfer that buys is amortised over
-every query row, so this kernel spends it instead: batched GQA over
-``[kv_head, group, query, D]``, one accumulator, store fuses.
+Batched GQA over ``[kv_head, group, query, D]``, one accumulator, store fuses.
+
+Ported verbatim from ``spyre_inference/v1/attention/ops/page_attn_prefill.py`` at spyre-inference 3e880fc
+(only the import paths differ).
 """
 
 import torch
 
-from sglang_spyre_backend.attn_dynamic_kv import walk_operands
-from sglang_spyre_backend.ops.tile_loop import walk_tiles
+from sglang_spyre_backend.ops.sinks import normalize
 
 
-def page_attn_head_major_prefill_kernel(
+def page_attn_prefill_kernel(
+    *,
     query,
     query_row_index,
     k_pages,
@@ -42,23 +42,32 @@ def page_attn_head_major_prefill_kernel(
     logits_soft_cap=0.0,
     out=None,
     v_scale=None,
-    kv_dyn_range=None,
+    sinks=None,
+    page_group=1,
 ):
     """Online softmax attention over ``num_blocks`` pages of the unfolded cache.
 
-    The page walk goes through `walk_tiles`. Shapes are
-    ``page_attn_head_major_decode``'s, except:
+    The page walk is a `for_each_tile`. Expected shapes:
+        query: [num_tokens, num_heads, head_size], the whole batch's query
+        query_row_index: [padded_query_len] int32 device tensor of this sequence's
+            absolute query rows.
+        k_pages / v_pages: [num_blocks_total, num_kv_heads, block_size, head_size]
         page_index_table: [num_blocks, INT32_ELEMS_PER_STICK] int32 device tensor, row i
-            holding the i-th active block's page index at column 0, indexing
-            ``[num_blocks_total, num_kv_heads, block_size, head_size]``.
+            holding the i-th active block's page index at column 0.
         mask_stack: [num_blocks, padded_query_len, block_size], tiled on dim 0.
+        out: buffer to store into, or None to return the result instead.
         v_scale: float V scale of a float8 cache, None for a model-dtype one; the caller
             folds k_scale into ``scale``.
-        kv_dyn_range: ``(min, max)`` pages under SPYRE_ATTN_DYNAMIC_KV, else None. The page table and the
-            mask stack are then torch-spyre declared tensors (``.to("spyre", dynamic=...)``) at the real page
-            count, so ``num_blocks`` is ignored and the walk's trip count is their dim 0 (one binary per range,
-            bound at launch). See ``attn_dynamic_kv.walk_operands``.
+        sinks: [num_kv_heads, num_queries_per_kv, 1] per-head sink logits, or None.
+        page_group: pages per online-softmax update; must divide num_blocks.
     """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    if page_group < 1 or num_blocks % page_group:
+        raise ValueError(
+            f"page_group={page_group} must be a positive divisor of num_blocks={num_blocks}"
+        )
+    grouped = page_group > 1
     num_queries_per_kv = num_heads // num_kv_heads
 
     # Gathered, not sliced outside: since torch-spyre#4449 a view's storage_offset is a
@@ -71,21 +80,35 @@ def page_attn_head_major_prefill_kernel(
         .transpose(1, 2)
         .reshape(num_kv_heads, num_queries_per_kv, padded_query_len, head_size)
     )
+    if grouped:
+        q = q.unsqueeze(0)
 
-    # Both walks tile tensor axes, so what an unrolled walk read per block arrives
+    # `for_each_tile` tiles tensor axes, so what an unrolled walk read per block arrives
     # stacked on dim 0.
-    pages, masks = walk_operands(page_index_table, mask_stack, num_blocks, kv_dyn_range)
-    operands = (pages, k_pages, v_pages, masks, q)
+    operands = (page_index_table[:num_blocks], k_pages, v_pages, mask_stack[:num_blocks], q)
     dims: tuple[int | None, ...] = (0, None, None, 0, None)
+
+    def fold_group(tile, reduce):
+        return reduce(tile, dim=0, keepdim=True) if grouped else tile
 
     def block_body(carry, tiles):
         page_index, k_pages, v_pages, mask_tile, q = tiles
 
         # One row of the unfolded cache: the folded per-kv-head gather exists to split for LX
-        # residency. index_select, not subscripting, which lowers to aten.index and fails eager.
-        page_idx = page_index[0, 0:1]
-        k_page = k_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
-        v_page = v_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
+        # residency. index_select, not subscripting, which round-trips the index through the host
+        # in eager.
+        if grouped:
+            page_idx = page_index[:, 0]
+            # The group stays a batch axis: merging it into the token axis crosses the kv axis,
+            # which is not viewable and lowers to a strided copy the backend rejects.
+            k_page = k_pages.index_select(0, page_idx).unsqueeze(2)
+            v_page = v_pages.index_select(0, page_idx).unsqueeze(2)
+            mask = mask_tile.unsqueeze(1).unsqueeze(1)
+        else:
+            page_idx = page_index[0, 0:1]
+            k_page = k_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
+            v_page = v_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
+            mask = mask_tile[0]
         if k_page.dtype != q.dtype:
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
@@ -95,17 +118,8 @@ def page_attn_head_major_prefill_kernel(
             # Before the mask add: tanh(-inf/cap)*cap is -cap, not -inf, so capping after it
             # would un-mask the padded lanes.
             scores = torch.tanh(scores / logits_soft_cap) * logits_soft_cap
-        scores = scores + mask_tile[0]
-        scores_max = torch.amax(scores, dim=-1, keepdim=True)
-
-        # `carry is None` is required for SPYRE_ATTN_FOR_EACH_TILE=0
-        if carry is None:
-            tile_probs = torch.exp(scores - scores_max)
-            return (
-                scores_max,
-                tile_probs.sum(dim=-1, keepdim=True),
-                torch.matmul(tile_probs, v_page),
-            ), None
+        scores = scores + mask
+        scores_max = fold_group(torch.amax(scores, dim=-1, keepdim=True), torch.amax)
 
         tile_max, tile_sum, tile_output = carry
         # Read tile_max before the maximum that supersedes it, or the tiled lowering
@@ -113,27 +127,33 @@ def page_attn_head_major_prefill_kernel(
         rescale = torch.exp(-torch.relu(scores_max - tile_max))
         new_max = torch.maximum(tile_max, scores_max)
         tile_probs = torch.exp(scores - new_max)
-        new_sum = tile_sum * rescale + tile_probs.sum(dim=-1, keepdim=True)
-        new_output = tile_output * rescale + torch.matmul(tile_probs, v_page)
+        new_sum = tile_sum * rescale + fold_group(tile_probs.sum(dim=-1, keepdim=True), torch.sum)
+        new_output = tile_output * rescale + fold_group(torch.matmul(tile_probs, v_page), torch.sum)
         return (new_max, new_sum, new_output), None
 
-    state_shape = (num_kv_heads, num_queries_per_kv, padded_query_len, 1)
+    group_axis = (1,) if grouped else ()
+    state_shape = (*group_axis, num_kv_heads, num_queries_per_kv, padded_query_len, 1)
     state_kwargs = {"dtype": q.dtype, "device": q.device}
-    (_, tile_sum, tile_output), _ = walk_tiles(
+    (tile_max, tile_sum, tile_output), _ = for_each_tile(
         block_body,
         operands,
         dims=dims,
-        tile_size=1,
+        tile_size=page_group,
         init=(
             torch.full(state_shape, float("-inf"), **state_kwargs),
             torch.zeros(state_shape, **state_kwargs),
             torch.zeros(
-                (num_kv_heads, num_queries_per_kv, padded_query_len, head_size),
+                (*group_axis, num_kv_heads, num_queries_per_kv, padded_query_len, head_size),
                 **state_kwargs,
             ),
         ),
     )
-    attn = tile_output / tile_sum
+    if grouped:
+        tile_max, tile_sum, tile_output = (t.squeeze(0) for t in (tile_max, tile_sum, tile_output))
+    # The state has a query-row axis the sinks broadcast over.
+    attn = normalize(
+        tile_max, tile_sum, tile_output, None if sinks is None else sinks.unsqueeze(-1)
+    )
     attn = attn.reshape(1, num_heads, padded_query_len, head_size).transpose(1, 2)
     attn = attn.reshape(padded_query_len, num_heads, head_size)
     if v_scale is not None and v_scale != 1.0:

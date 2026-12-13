@@ -23,10 +23,10 @@ import pytest
 import torch
 from torch._dynamo.testing import CompileCounter
 
+from _attn_helpers import use_eager_cpu_kernels
+
 from sglang_spyre_backend import spyre_attention as sa
 from sglang_spyre_backend.canonical_dispatch import canonical_dispatch
-from sglang_spyre_backend.ops import batched_decode_head_major as bdhm
-from sglang_spyre_backend.ops import tile_loop
 
 BLOCK = 64
 
@@ -45,7 +45,6 @@ class _Cfg:
     max_model_len: int = 256
     max_num_batched_tokens: int = 128
     max_num_seqs: int = 1
-    min_num_kv_heads: int = 2
 
 
 _CALL = {}
@@ -108,22 +107,12 @@ def cpu_kernels(monkeypatch):
     # Entries live on the kernel's code object, across tests and backends: start each test from an empty cache
     # (and under dynamo's per-code recompile limit, past which calls silently run eager).
     torch._dynamo.reset()
-    monkeypatch.setattr(tile_loop, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(bdhm, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(sa, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(sa, "_page_attn_decode_compiled", sa.page_attn_head_major_decode_kernel)
-    monkeypatch.setattr(sa, "_batched_decode_compiled", sa.batched_decode_head_major_kernel)
-    monkeypatch.setattr(sa, "_run_with_capped_cores", lambda units, fn, *args: fn(*args))
-    monkeypatch.setattr(
-        sa,
-        "convert",
-        lambda t, device=None, dtype=None, device_layout=None: (t.long() if t.dtype == torch.int32 else t),
-    )
-    monkeypatch.setattr(sa.envs, "SPYRE_BATCHED_DECODE", False, raising=False)
+    # Eager kernels through the Python tile walk; only the prefill entry is compiled below.
+    use_eager_cpu_kernels(monkeypatch)
 
     def use_prefill(on):
         cnt = CompileCounter()
-        compiled = torch.compile(sa.page_attn_head_major_prefill_kernel, backend=cnt, dynamic=False)
+        compiled = torch.compile(sa.page_attn_prefill, backend=cnt, dynamic=False)
         monkeypatch.setattr(sa, "_page_attn_prefill_compiled", canonical_dispatch(compiled, on=on))
         return cnt
 
@@ -131,7 +120,7 @@ def cpu_kernels(monkeypatch):
 
 
 def _impl_and_cache(heads=4, kv_heads=2, head=64, num_pages=8):
-    impl = sa.SpyreHeadMajorAttention(
+    impl = sa.SpyreAttentionImpl(
         num_heads=heads, num_kv_heads=kv_heads, head_size=head, scale=head**-0.5, block_size=BLOCK,
         staging_rows=129, model_dtype=torch.float32,
     )
@@ -167,8 +156,10 @@ def test_recorded_variant_serves_opaque_op_caller(cpu_kernels, on):
     with torch.no_grad():
         impl.record_graphs(kv, builder)
     recorded = cnt.frame_count
-    assert recorded >= 3  # num_blocks {4, 2, 1} at the 128-row query bucket
-    md = _runtime_md(builder, kv_len=100, query_len=50)  # (2 blocks, q 128): recorded
+    # One kernel per query bucket {1, 128}, traced at the page range's maximum (4 pages); on
+    # the card it serves every page count, on CPU the static shapes specialize it.
+    assert recorded == 2
+    md = _runtime_md(builder, kv_len=200, query_len=50)  # (4 pages, q 128): recorded
     q, out = impl.staging_buffers(torch.device("cpu"))
     q.normal_()
     _CALL["args"] = (impl, kv, md)
@@ -177,7 +168,7 @@ def test_recorded_variant_serves_opaque_op_caller(cpu_kernels, on):
     assert cnt.frame_count == (recorded if on else recorded + 1)
     # And the eager caller (the draft's eager path) shares it too.
     with torch.no_grad():
-        impl.forward(q, out, kv, _runtime_md(builder, kv_len=100, query_len=50))
+        impl.forward(q, out, kv, _runtime_md(builder, kv_len=200, query_len=50))
     assert cnt.frame_count == (recorded if on else recorded + 1)
 
 
@@ -190,7 +181,7 @@ def test_fixed_variants_are_the_runtime_entries(cpu_kernels):
     recorded = cnt.frame_count
     assert recorded == 2
     # A runtime forward built as SpyreDraftRowAttention._metadata builds it: real pages, a masked tail.
-    md = sa.SpyreHeadMajorAttention.fixed_variant_metadata(3, 4, BLOCK, torch.float32)
+    md = sa.SpyreAttentionImpl.fixed_variant_metadata(3, 4, BLOCK, torch.float32)
     md.attention_mask_stacks[0][2:] = torch.finfo(torch.float32).min
     md.page_index_tables_cpu[0][:, 0] = torch.tensor([5, 6, 7], dtype=torch.int32)
     q, out = impl.staging_buffers(torch.device("cpu"))

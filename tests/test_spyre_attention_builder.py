@@ -1,171 +1,299 @@
-"""Card-free: the ported metadata builder and head-major kernels against dense attention.
+"""Card-free: the ported metadata builder and kernels (spyre-inference 3e880fc) against dense attention.
 
-Drives ``SpyreAttentionMetadataBuilder`` and ``SpyreHeadMajorAttention`` end to end on
-CPU, through the Python page walk, for the cases the SGLang port adds to the previous
-baseline: sliding-window masks with active-block skipping, attention logit soft-capping,
-grouped-query heads, prefill vs decode dispatch, and the batched decode kernel that a
-one-sequence decode step now takes.
+Drives ``SpyreAttentionMetadataBuilder`` and ``SpyreAttentionImpl`` end to end on CPU, through
+the Python tile walk (``_attn_helpers.use_eager_cpu_kernels``), for every dispatch the SGLang
+backend reaches: prefill and chunked-prefill continuations (per-sequence page-group kernel at a
+declared page range), decode of 1..N sequences on the shared-slot kernel, jagged decode batches
+split into grouped calls, the per-bucket batched kernel, mixed decode + prefill batches,
+speculative-verify tree masks, sliding windows, logit soft-capping and attention sinks.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytest
 import torch
+from _attn_helpers import (
+    CONFIG,
+    dense_reference,
+    make_builder,
+    reset_config,
+    use_eager_cpu_kernels,
+    use_per_bucket_decode,
+)
 
-from sglang_spyre_backend.ops import tile_loop
-from sglang_spyre_backend.ops import batched_decode_head_major as bdhm
+from sglang_spyre_backend import envs
 from sglang_spyre_backend import spyre_attention as sa
 
 BLOCK = 64
-
-
-@dataclass(frozen=True)
-class _Cfg:
-    block_size: int = BLOCK
-    max_model_len: int = 1024
-    max_num_batched_tokens: int = 512
-    max_num_seqs: int = 1
-    min_num_kv_heads: int = 2
+DTYPE = torch.float32
 
 
 @pytest.fixture(autouse=True)
-def _cpu_kernels(monkeypatch):
-    # The Python page walk (carry=None on the first tile) runs on CPU; for_each_tile
-    # is a Spyre lowering. Kernels are called eagerly, not through torch.compile.
-    monkeypatch.setattr(tile_loop, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(bdhm, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(sa, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(sa, "_page_attn_prefill_compiled", sa.page_attn_head_major_prefill_kernel)
-    monkeypatch.setattr(sa, "_page_attn_decode_compiled", sa.page_attn_head_major_decode_kernel)
-    monkeypatch.setattr(sa, "_batched_decode_compiled", sa.batched_decode_head_major_kernel)
-    monkeypatch.setattr(sa, "_run_with_capped_cores", lambda units, fn, *args: fn(*args))
-    # Host stand-in for the device transfer: CPU index_copy_ takes int64 rows where
-    # Spyre takes int32, so integer metadata is widened on the way "to the device".
-    monkeypatch.setattr(
-        sa,
-        "convert",
-        lambda t, device=None, dtype=None, device_layout=None: (
-            t.long() if t.dtype == torch.int32 else t
-        ),
-    )
+def _cpu(monkeypatch):
+    envs.clear_env_cache()
+    cfg = reset_config()
+    cfg.block_size = BLOCK
+    cfg.max_model_len = 2048
+    cfg.max_num_batched_tokens = 512
+    cfg.max_num_seqs = 8
+    use_eager_cpu_kernels(monkeypatch)
+    yield
+    envs.clear_env_cache()
 
 
-def _dense_reference(q, k, v, kv_len, query_len, scale, window, cap):
-    """Causal (optionally windowed, capped) attention over one sequence, fp32."""
-    heads, kv_heads = q.shape[1], k.shape[1]
-    group = heads // kv_heads
-    out = torch.empty(query_len, heads, q.shape[2])
-    context = kv_len - query_len
-    for i in range(query_len):
-        pos = context + i
-        lo = 0 if window is None else max(0, pos - window + 1)
-        for h in range(heads):
-            kh = k[lo : pos + 1, h // group].float()
-            vh = v[lo : pos + 1, h // group].float()
-            sc = (q[i, h].float() @ kh.T) * scale
-            if cap:
-                sc = torch.tanh(sc / cap) * cap
-            out[i, h] = torch.softmax(sc, dim=-1) @ vh
-    return out
-
-
-def _run(kv_len, query_len, *, heads=4, kv_heads=2, head=64, window=None, cap=0.0, pages=None):
-    torch.manual_seed(0)
-    dtype = torch.float32
-    num_blocks = (kv_len + BLOCK - 1) // BLOCK
-    pages = pages or list(range(3, 3 + num_blocks))
-    num_pages = max(pages) + 2
-    spec = sa.GroupSpec(heads, kv_heads, head, window)
-    builder = sa.SpyreAttentionMetadataBuilder(spec, _Cfg(min_num_kv_heads=kv_heads), dtype)
-    impl = sa.SpyreHeadMajorAttention(
+def _impl(heads, kv_heads, head, *, cap=0.0, sinks=None, staging_rows=513):
+    return sa.SpyreAttentionImpl(
         num_heads=heads,
         num_kv_heads=kv_heads,
         head_size=head,
         scale=head**-0.5,
         block_size=BLOCK,
-        staging_rows=513,
+        staging_rows=staging_rows,
         logits_soft_cap=cap,
-        model_dtype=dtype,
+        model_dtype=DTYPE,
+        sinks=sinks,
     )
-    k = torch.randn(kv_len, kv_heads, head)
-    v = torch.randn(kv_len, kv_heads, head)
-    q = torch.randn(query_len, heads, head)
-    kv_cache = sa.SpyrePagedKVCache(
-        torch.zeros(num_pages, kv_heads, BLOCK, head), torch.zeros(num_pages, kv_heads, BLOCK, head)
-    )
-    # Write the whole sequence through the ported head-major store index.
-    slots = torch.tensor([pages[t // BLOCK] * BLOCK + t % BLOCK for t in range(kv_len)])
-    k_rows, v_rows = impl.kv_slot_views(kv_cache)
-    for h, idx in enumerate(impl.kv_write_index(slots, torch.device("cpu"))):
-        k_rows.index_copy_(0, idx, k[:, h])
-        v_rows.index_copy_(0, idx, v[:, h])
 
-    # As wide as the engine's table, ceil(max_model_len / block_size); padding is page 0.
-    block_table = torch.zeros(1, _Cfg.max_model_len // BLOCK, dtype=torch.int32)
-    block_table[0, : len(pages)] = torch.tensor(pages, dtype=torch.int32)
+
+def _run(
+    seqs,
+    *,
+    heads=4,
+    kv_heads=2,
+    head=64,
+    window=None,
+    cap=0.0,
+    trees=None,
+    sinks=None,
+    num_pages=None,
+    seed=0,
+):
+    """``seqs``: list of (kv_len, query_len). Writes every sequence's whole K/V through the
+    head-major store index into distinct, shuffled pages, runs one step's attention and returns
+    (output rows, dense reference rows, metadata)."""
+    gen = torch.Generator().manual_seed(seed)
+    blocks = [(kv + BLOCK - 1) // BLOCK for kv, _ in seqs]
+    num_pages = num_pages or max(sum(blocks) + 4, 200)
+    perm = torch.randperm(num_pages - 1, generator=gen)[: sum(blocks)] + 1  # page 0: padding
+    width = (CONFIG.max_model_len + BLOCK - 1) // BLOCK
+    block_table = torch.zeros(len(seqs), width, dtype=torch.int32)
+    first = 0
+    for s, n in enumerate(blocks):
+        block_table[s, :n] = perm[first : first + n].to(torch.int32)
+        first += n
+    CONFIG.kv_pages = num_pages
+    builder = make_builder(heads, kv_heads, head, window, DTYPE)
+    impl = _impl(heads, kv_heads, head, cap=cap, sinks=sinks)
+    kv_cache = sa.SpyrePagedKVCache(
+        torch.zeros(num_pages, kv_heads, BLOCK, head, dtype=DTYPE),
+        torch.zeros(num_pages, kv_heads, BLOCK, head, dtype=DTYPE),
+    )
+    ks, vs, qs, new_slots = [], [], [], []
+    for s, (kv_len, query_len) in enumerate(seqs):
+        k = torch.randn(kv_len, kv_heads, head, generator=gen)
+        v = torch.randn(kv_len, kv_heads, head, generator=gen)
+        q = torch.randn(query_len, heads, head, generator=gen)
+        slots = torch.tensor(
+            [int(block_table[s, t // BLOCK]) * BLOCK + t % BLOCK for t in range(kv_len)]
+        )
+        impl.do_kv_cache_update(k, v, kv_cache, impl.kv_write_index(slots, torch.device("cpu")))
+        ks.append(k)
+        vs.append(v)
+        qs.append(q)
+        new_slots.append(slots[kv_len - query_len :])
+    query_lens = [q for _, q in seqs]
     md = builder.build(
         sa.SeqBatch(
-            query_start_loc=torch.tensor([0, query_len], dtype=torch.int32),
-            seq_lens=torch.tensor([kv_len], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, *query_lens]).cumsum(0).to(torch.int32),
+            seq_lens=torch.tensor([kv for kv, _ in seqs], dtype=torch.int32),
             block_table=block_table,
-            slot_mapping=slots[kv_len - query_len :],
+            slot_mapping=torch.cat(new_slots),
+            tree_masks=trees,
         )
     )
-    q_staging = torch.zeros(513, heads, head, dtype=dtype)
-    out_staging = torch.zeros(513, heads, head, dtype=dtype)
-    q_staging[:query_len] = q
+    q_staging, out_staging = impl.staging_buffers(torch.device("cpu"))
+    q_staging.zero_()
+    out_staging.fill_(float("nan"))
+    q_staging[: sum(query_lens)] = torch.cat(qs)
     impl.forward(q_staging, out_staging, kv_cache, md)
-    expected = _dense_reference(q, k, v, kv_len, query_len, head**-0.5, window, cap)
-    return out_staging[:query_len], expected, md
+    expected = []
+    for s, (kv_len, query_len) in enumerate(seqs):
+        tree = None if trees is None else trees[s]
+        ref = dense_reference(qs[s], ks[s], vs[s], kv_len, query_len, head**-0.5, window, cap, tree)
+        if sinks is not None:
+            ref = _with_sinks(qs[s], ks[s], vs[s], kv_len, query_len, head**-0.5, sinks)
+        expected.append(ref)
+    return out_staging[: sum(query_lens)], torch.cat(expected), md
 
 
-@pytest.mark.parametrize("kv_len,query_len", [(40, 40), (200, 200), (300, 45)])
+def _with_sinks(q, k, v, kv_len, query_len, scale, sinks):
+    heads, kv_heads = q.shape[1], k.shape[1]
+    group = heads // kv_heads
+    out = torch.empty(query_len, heads, q.shape[2])
+    context = kv_len - query_len
+    for i in range(query_len):
+        for h in range(heads):
+            sc = (q[i, h] @ k[: context + i + 1, h // group].T) * scale
+            p = torch.softmax(torch.cat([sc, sinks[h : h + 1]]), dim=-1)[:-1]
+            out[i, h] = p @ v[: context + i + 1, h // group]
+    return out
+
+
+def _close(got, expected):
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.parametrize("kv_len,query_len", [(40, 40), (200, 200), (300, 45), (512, 512)])
 def test_prefill_matches_dense(kv_len, query_len):
-    got, expected, md = _run(kv_len, query_len)
+    got, expected, md = _run([(kv_len, query_len)])
     assert md.aligned_query_lens == [512]
-    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+    # Page-range path: the walk is a multiple of the prefill page group, at least 8 pages.
+    assert md.prefill_page_range is not None
+    assert md.attention_mask_stacks[0].shape[0] % 8 == 0
+    _close(got, expected)
 
 
-@pytest.mark.parametrize("kv_len", [1, 63, 64, 65, 300])
-def test_decode_takes_batched_kernel_and_matches_dense(kv_len):
-    got, expected, md = _run(kv_len, 1)
-    # Since spyre-inference #1068 a single decoding sequence runs the batched kernel.
-    assert md.padded_num_seqs == 1
-    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+def test_chunked_prefill_continuation_matches_dense():
+    """An EXTEND over a radix-cached prefix: 300 committed keys, 200 new rows."""
+    got, expected, md = _run([(500, 200)])
+    assert md.apply_causal_mask
+    _close(got, expected)
 
 
-@pytest.mark.parametrize("kv_len,query_len", [(300, 300), (300, 1), (500, 40)])
-def test_sliding_window_matches_dense(kv_len, query_len):
-    got, expected, md = _run(kv_len, query_len, window=128)
+@pytest.mark.parametrize("kv_lens", [[1], [63], [64, 65], [300, 1, 700, 64]])
+def test_decode_runs_the_shared_slot_kernel(kv_lens, monkeypatch):
+    calls = []
+    real = sa._batched_decode_compiled
+    monkeypatch.setattr(sa, "_batched_decode_compiled", lambda **kw: calls.append(kw) or real(**kw))
+    got, expected, md = _run([(kv, 1) for kv in kv_lens])
+    # Every decode batch, one sequence included, takes the batched kernel (#1757, #1826).
+    assert md.shared_slot_seqs == 8
+    assert md.padded_num_seqs == 1 and md.blocks_per_chunk == 64
+    assert len(calls) == 1 and calls[0]["slot_onehot"] is not None
+    _close(got, expected)
+
+
+def test_jagged_decode_splits_into_grouped_calls(monkeypatch):
+    """1 x 256 + 31 x 8 pages on 32 shared slots: the long sequence runs apart from the short
+    ones (upstream test_decode_grouping's case), each group scattered back into its rows."""
+    from sglang_spyre_backend import spyre_attn_bucketer
+
+    CONFIG.max_model_len = 256 * BLOCK
+    CONFIG.max_num_seqs = 32
+    monkeypatch.setattr(spyre_attn_bucketer, "shared_block_slots", lambda *a, **k: 32)
+    monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+    envs.clear_env_cache()
+    seqs = [(256 * BLOCK, 1)] + [(8 * BLOCK - i, 1) for i in range(31)]
+    got, expected, md = _run(seqs, heads=2, kv_heads=1)
+    assert [g.rows_cpu.tolist() for g in md.decode_groups] == [[0], list(range(1, 32))]
+    _close(got, expected)
+
+
+def test_per_bucket_batched_decode_matches_dense(monkeypatch):
+    use_per_bucket_decode(monkeypatch)
+    got, expected, md = _run([(300, 1), (700, 1), (64, 1)])
+    assert md.shared_slot_seqs is None and md.padded_num_seqs == 4
+    assert md.chunk_range is not None
+    _close(got, expected)
+
+
+def test_mixed_decode_and_prefill_batch(monkeypatch):
+    """Leading decodes take the batched kernel, the prefill the per-sequence loop."""
+    page_calls = []
+    real = sa._page_attn_prefill_compiled
+    monkeypatch.setattr(
+        sa, "_page_attn_prefill_compiled", lambda **kw: page_calls.append(kw) or real(**kw)
+    )
+    got, expected, md = _run([(300, 1), (129, 1), (400, 100)])
+    assert md.num_decode_seqs == 2
+    assert len(page_calls) == 1
+    _close(got, expected)
+
+
+def test_one_token_extend_joins_the_decode_prefix():
+    _, _, md = _run([(300, 1), (65, 1)])
+    assert md.num_decode_seqs == 2
+
+
+def test_trailing_decode_after_a_prefill_runs_the_prefill_kernel():
+    """SGLang's mixed batch puts prefills first; a decode after them takes the per-sequence
+    kernel at width 1 (the recorded (pages, 1) variant)."""
+    got, expected, md = _run([(400, 100), (300, 1)])
+    assert md.num_decode_seqs == 0
+    assert md.aligned_query_lens == [512, 1]
+    _close(got, expected)
+
+
+def test_tree_verify_masks_match_dense():
+    """TARGET_VERIFY: 4 draft rows per request under a tree over the new keys."""
+    n = 4
+    tree = torch.tensor(
+        [[1, 0, 0, 0], [1, 1, 0, 0], [1, 0, 1, 0], [1, 1, 0, 1]], dtype=torch.bool
+    )
+    CONFIG.extra_query_buckets = (n,)
+    got, expected, md = _run([(300, n), (77, n)], trees=[tree, None])
+    assert md.aligned_query_lens == [n, n]
+    _close(got, expected)
+
+
+@pytest.mark.parametrize("seqs", [[(300, 300)], [(300, 1)], [(500, 40)], [(900, 1), (200, 1)]])
+def test_sliding_window_matches_dense(seqs):
+    got, expected, md = _run(seqs, window=128)
     assert md.active_block_indices is not None
-    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+    _close(got, expected)
 
 
 def test_sliding_window_skips_blocks_outside_every_window():
-    _, _, md = _run(500, 1, window=64)
+    _, _, md = _run([(500, 1)], window=64)
     # Window 64 at position 499 touches blocks 6 and 7 only; padding repeats the last.
     active = md.active_block_indices[0]
     assert set(active) <= {6, 7}
     assert md.attention_mask_stacks[0].shape[0] == len(active)
 
 
-@pytest.mark.parametrize("query_len", [1, 37])
-def test_logit_soft_cap_matches_dense(query_len):
-    got, expected, _ = _run(200, query_len, cap=3.0)
-    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+@pytest.mark.parametrize("seqs", [[(200, 1)], [(200, 37)], [(200, 1), (90, 1)]])
+def test_logit_soft_cap_matches_dense(seqs):
+    got, expected, _ = _run(seqs, cap=3.0)
+    _close(got, expected)
 
 
-def test_scattered_pages_are_gathered_by_the_page_table():
-    got, expected, _ = _run(200, 7, pages=[9, 2, 5, 7])
-    torch.testing.assert_close(got, expected, atol=2e-4, rtol=2e-4)
+@pytest.mark.parametrize("seqs", [[(200, 1)], [(200, 37)]])
+def test_sinks_match_dense(seqs):
+    sinks = torch.tensor([0.5, -1.0, 2.0, 0.0])
+    got, expected, _ = _run(seqs, sinks=sinks)
+    _close(got, expected)
+
+
+@pytest.mark.parametrize("heads,kv_heads,head", [(8, 1, 64), (8, 8, 64), (4, 2, 128)])
+def test_head_configs(heads, kv_heads, head):
+    got, expected, _ = _run([(300, 45), (200, 1)], heads=heads, kv_heads=kv_heads, head=head)
+    _close(got, expected)
+
+
+def test_a_small_cache_declines_the_whole_cache_gather():
+    """With fewer pages than one chunk's gather the per-sequence loop serves decode
+    (torch-spyre#4033)."""
+    got, expected, md = _run([(64, 1)], num_pages=24)
+    assert md.shared_slot_seqs is None
+    _close(got, expected)
+
+
+def test_move_slots_copies_token_rows():
+    impl = _impl(4, 2, 64)
+    kv_cache = sa.SpyrePagedKVCache(
+        torch.randn(4, 2, BLOCK, 64, dtype=DTYPE), torch.randn(4, 2, BLOCK, 64, dtype=DTYPE)
+    )
+    before = [t.clone() for t in kv_cache]
+    src, dst = torch.tensor([65, 130, 7]), torch.tensor([3, 200, 7])
+    impl.move_slots(kv_cache, src, dst)
+    for t, old in zip(kv_cache, before):
+        for s_, d_ in zip(src.tolist(), dst.tolist()):
+            torch.testing.assert_close(t[d_ // BLOCK, :, d_ % BLOCK], old[s_ // BLOCK, :, s_ % BLOCK])
 
 
 def test_head_major_write_index_layout():
-    impl = sa.SpyreHeadMajorAttention(
-        num_heads=4, num_kv_heads=2, head_size=64, scale=1.0, block_size=BLOCK, staging_rows=8
-    )
+    impl = _impl(4, 2, 64, staging_rows=8)
     idx = impl.kv_write_index(torch.tensor([0, 1, 64, 130]), torch.device("cpu"))
     # Row (block * KV + h) * block_size + offset.
     assert idx[0].tolist() == [0, 1, 128, 258]
@@ -173,7 +301,70 @@ def test_head_major_write_index_layout():
 
 
 def test_builder_rejects_unaligned_block_size():
+    CONFIG.block_size = 96
     with pytest.raises(ValueError, match="multiple of 64"):
-        sa.SpyreAttentionMetadataBuilder(
-            sa.GroupSpec(4, 2, 64, None), _Cfg(block_size=96), torch.float32
-        )
+        make_builder(4, 2, 64, None, DTYPE)
+
+
+def test_record_graphs_covers_every_dispatch_with_few_variants(monkeypatch):
+    """bs=4 / max_model_len 8192 / 512-token budget, TP4 Granite heads (8 q, 2 kv, 128): the
+    recorder traces one prefill and one width-1 page-range kernel plus one shared-slot decode
+    kernel, and every later dispatch reuses them (no new trace key)."""
+    CONFIG.max_model_len = 8192
+    CONFIG.max_num_seqs = 4
+    CONFIG.kv_pages = 600
+    builder = make_builder(8, 2, 128, None, DTYPE)
+    kv_cache = sa.SpyrePagedKVCache(
+        torch.zeros(600, 2, BLOCK, 128, dtype=DTYPE), torch.zeros(600, 2, BLOCK, 128, dtype=DTYPE)
+    )
+    keys = set()
+
+    def key_of(kw, range_arg, table):
+        rng = kw[range_arg]
+        return (table, kw[range_arg] is not None, rng["max"] if rng else kw[table].shape[0],
+                kw.get("padded_query_len"), kw.get("slot_onehot") is not None)
+
+    real_p, real_d = sa._page_attn_prefill_compiled, sa._batched_decode_compiled
+    monkeypatch.setattr(sa, "_page_attn_prefill_compiled",
+                        lambda **kw: keys.add(key_of(kw, "page_range", "page_index_table")) or real_p(**kw))
+    monkeypatch.setattr(sa, "_batched_decode_compiled",
+                        lambda **kw: keys.add(key_of(kw, "chunk_range", "chunk_page_ids")) or real_d(**kw))
+    impl = _impl(8, 2, 128)
+    assert impl.record_graphs(kv_cache, builder) == 3
+    recorded = set(keys)
+    assert len(recorded) == 3
+    for seqs in ([(5000, 1)], [(65, 1), (8000, 1), (300, 1), (1, 1)], [(700, 200)], [(64, 1), (900, 300)]):
+        batch_blocks = [(kv + BLOCK - 1) // BLOCK for kv, _ in seqs]
+        width = 8192 // BLOCK
+        table = torch.zeros(len(seqs), width, dtype=torch.int32)
+        for s, n in enumerate(batch_blocks):
+            table[s, :n] = torch.arange(1, n + 1)
+        qlens = [q for _, q in seqs]
+        md = builder.build(sa.SeqBatch(
+            query_start_loc=torch.tensor([0, *qlens]).cumsum(0).to(torch.int32),
+            seq_lens=torch.tensor([kv for kv, _ in seqs], dtype=torch.int32),
+            block_table=table,
+            slot_mapping=torch.zeros(sum(qlens), dtype=torch.int64),
+        ))
+        q_staging, out_staging = impl.staging_buffers(torch.device("cpu"))
+        impl.forward(q_staging, out_staging, kv_cache, md)
+    assert keys == recorded
+
+
+@pytest.mark.parametrize("seqs", [[(300, 45)], [(300, 1), (70, 1)]])
+def test_compiled_kernels_match_dense_on_cpu(seqs, monkeypatch):
+    """The real torch.compile entry points (``_compile_with_dynamic_count`` over for_each_tile)
+    on CPU tensors: what the recorder traces, minus the Spyre lowering."""
+    import os
+
+    # A runtime-free registration of torch-spyre's ops (tile_dim_marker); the bad-fork flag
+    # keeps the device runtime from ever starting in this process.
+    os.environ.setdefault("IS_INDUCTOR_SPAWNED_SUBPROCESS", "1")
+    import torch_spyre
+
+    torch_spyre._autoload()
+    monkeypatch.undo()
+    monkeypatch.setattr(sa, "_run_with_capped_cores", lambda units, fn, *a, **kw: fn(*a, **kw))
+    torch._dynamo.reset()
+    got, expected, _ = _run(seqs)
+    _close(got, expected)
