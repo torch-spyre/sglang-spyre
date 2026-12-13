@@ -4,7 +4,7 @@
 # --speculative-num-draft-tokens 16 = anchor + num_speculative_tokens 15, SPYRE_XPRESS_TOPC=128, fp16, context 512,
 # radix cache off). Bench: tests/data/xpress_cases.json (13 cases), greedy, NEW (default 128) tokens, ignore EOS, bs 1.
 #   tests/run_xpress.sh <sgl|si> <tag> <cards: 1 | 0,1,2,3>     (TP = number of cards; each card's flock is held)
-#   NOSPEC=1: the spec-free run of the same engine.  si: the spyre-inference reference (vllm.LLM, the recipe verbatim;
+#   NOSPEC=1: the spec-free run of the same engine; LOGPROBS=1: top-2 logprobs per token (sgl leg, near-tie evidence).  si: the spyre-inference reference (vllm.LLM, the recipe verbatim;
 #   SI=<checkout with .venv>, default the perf stream's 3dfe784).  Results: $OUT/<tag>.{json,log,rounds.jsonl}.
 #   Losslessness: python tests/xpress_compare.py $OUT/<spec-free>.json $OUT/<tag>.json (token-exact per case).
 set +u; source /etc/bashrc >/dev/null 2>&1
@@ -16,7 +16,7 @@ TP=$(echo $CARDS | tr ',' '\n' | wc -l)
 export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=${HF_HOME:-/home/galbloch/} DTLOG_LEVEL=error
 export SPYRE_DEVICES=$CARDS AIU_WORLD_SIZE=$TP
 unset SPYRE_KERNEL_CACHE SPYRE_KERNEL_CACHE_DIR
-EXTRA="--new ${NEW:-128}"; [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"
+EXTRA="--new ${NEW:-128}"; [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"; [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
 CASES=${CASES:-$SRC/tests/data/xpress_cases.json}
 if [ "$LEG" = si ]; then
   export SPYRE_ATTN_QUERY_BUCKETS=1,16,64 VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-/tmp/xpress-vllm}
