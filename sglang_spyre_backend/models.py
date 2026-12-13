@@ -58,6 +58,7 @@ _GEMMA4_FULL_ATTENTION_ATTRS = {
 }
 _GEMMA4_TEXT_MODEL_TYPES = {"gemma4", "gemma4_text"}
 GEMMA4_TEXT_BACKBONE = "Gemma4ForCausalLM"
+GEMMA4_MULTIMODAL = "Gemma4ForConditionalGeneration"
 
 
 def repair_head_dim_access(config: Any) -> None:
@@ -77,6 +78,19 @@ def repair_head_dim_access(config: Any) -> None:
             values = {getattr(per_layer[i], src_attr) for i in full_idx}
             if len(values) == 1:
                 setattr(text_config, global_attr, values.pop())
+
+
+def _serve_vision(config: Any) -> bool:
+    """``SGLANG_SPYRE_VISION=1`` and a gemma-4 checkpoint with a vision tower: keep the
+    multimodal architecture (upstream's default for a vision checkpoint) instead of
+    pinning the text decoder."""
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+
+    return (
+        vision_gemma4.enabled()
+        and getattr(config, "model_type", None) in _GEMMA4_TEXT_MODEL_TYPES
+        and getattr(config, "vision_config", None) is not None
+    )
 
 
 def force_text_backbone(config: Any) -> Any:
@@ -203,6 +217,9 @@ def install() -> None:
     from sglang_spyre_backend import qwen3_5
 
     qwen3_5.install()
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+
+    vision_gemma4.install()
     _INSTALLED = True
 
 
@@ -223,6 +240,10 @@ def _patch_config_parse() -> None:
         def from_pretrained(*args, **kw):
             cfg = real_from_pretrained(*args, **kw)
             repair_head_dim_access(cfg)
+            if _serve_vision(cfg):
+                # SGLang's own Gemma4ForConditionalGeneration, its vision tower swapped for the
+                # Spyre port (vision.gemma4_mm); SGLang normalizes the multimodal config itself.
+                return cfg
             return force_text_backbone(cfg)
 
         AutoConfig.from_pretrained = from_pretrained
@@ -250,8 +271,12 @@ def post_load(model: torch.nn.Module) -> None:
         qwen3_5.post_load(model, device=torch.device("spyre"), dtype=torch.float16)
     body = getattr(model, "model", None)
     layers = getattr(body, "layers", None) if body is not None else None
-    if layers is not None and type(model).__name__ == GEMMA4_TEXT_BACKBONE:
-        is_moe = getattr(model.config, "enable_moe_block", False)
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+
+    # The multimodal model's text half: ``model.model`` aliases its ``language_model``.
+    vision_gemma4.post_load(model)
+    if layers is not None and type(model).__name__ in (GEMMA4_TEXT_BACKBONE, GEMMA4_MULTIMODAL):
+        is_moe = getattr(getattr(model.config, "text_config", model.config), "enable_moe_block", False)
         if not configure_gemma4_moe_layers(layers) and is_moe:
             raise RuntimeError(
                 "gemma-4 MoE checkpoint, but no decoder layer exposes `moe`: SGLang has "

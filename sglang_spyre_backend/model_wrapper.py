@@ -136,6 +136,17 @@ class _BodyBuckets:
                     put(ids_at, torch.nn.functional.pad(input_ids, (0, pad)))
             put(pos_at, positions.to(dtype=torch.int64).to(self.device))
             self._pad_spec_hidden(forward_batch, n, pad)
+            embeds, emb_at = get(3, "input_embeds")
+            if isinstance(embeds, torch.Tensor):
+                # A multimodal model hands the body its merged host embedding (vision.gemma4_mm):
+                # pad it with the tokens and cross the boundary here, once.
+                if embeds.device.type != "cpu":
+                    raise RuntimeError("Spyre body: input_embeds must arrive on the host to be bucketed")
+                if pad > 0:
+                    embeds = torch.nn.functional.pad(embeds, (0, 0, 0, pad))
+                if self.device.type == "spyre":
+                    embeds = embeds.to(torch.float16).to(self.device)
+                put(emb_at, embeds)
         return tuple(args), kwargs
 
     def _pad_spec_hidden(self, forward_batch, n: int, pad: int) -> None:
@@ -244,7 +255,9 @@ def bodify_model_for_spyre(model, token_buckets: list[int] | None = None, *, dev
     logger.info("bodify: re-dispatched %d fused ops", redispatched)
 
     # 3. Boundary hooks: embed output -> Spyre, body output -> CPU.
-    if embed is not None:
+    if embed is not None and not getattr(embed, "_spyre_host_merge", False):
+        # (A multimodal model's embedding stays on the host: its image rows merge there and
+        # the body pre-hook uploads the merged rows, see _BodyBuckets.pre.)
         embed.register_forward_hook(
             lambda mod, inp, out: _move(out, SPYRE).to(torch.float16)
             if isinstance(out, torch.Tensor)
