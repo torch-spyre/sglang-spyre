@@ -124,3 +124,19 @@ def test_grouped_layer_matches_ungrouped():
     got = enc._encoder_layer_grouped(h, mask, w, tuple(wg), heads, d, d**-0.5, 1e-5, "gelu")
     torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
 
+
+
+def test_cls_head_kernel_matches_hf_roberta_head():
+    from transformers import RobertaConfig
+    from transformers.models.roberta.modeling_roberta import RobertaClassificationHead
+
+    torch.manual_seed(3)
+    cfg = RobertaConfig(hidden_size=64, num_labels=1, classifier_dropout=0.0)
+    head = RobertaClassificationHead(cfg).eval()
+    for rows in (1, 2, 4, 8):
+        x = torch.randn(rows, 64)
+        got = enc._cls_head_kernel(
+            x, head.dense.weight.t(), head.dense.bias, head.out_proj.weight.t(), head.out_proj.bias
+        )
+        ref = head(x[:, None, :])  # takes features[:, 0, :]
+        torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)

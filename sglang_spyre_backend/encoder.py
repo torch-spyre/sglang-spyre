@@ -341,6 +341,24 @@ def _mean_pool_grid_reduce(prod, lens, extent: int):
     return (grid.to(torch.float32).sum(dim=1) / lens).to(prod.dtype)
 
 
+# Short-row pad of a classifier matmul (torch-spyre#4032; custom_ops/linear.py _PAD_ROWS).
+_PAD_ROWS = 8
+
+
+def _cls_head_kernel(x, dense_wt, dense_b, out_wt, out_b):
+    """``_roberta_classifier_head_kernel`` (v1/pool/spyre_pooler.py): dense -> tanh -> out_proj
+    on the CLS rows in one graph, fp16 on the card. BERT's pooler (dense + tanh) followed by
+    its classifier Linear is the same chain."""
+    rows = x.shape[0]
+    if 0 < rows < _PAD_ROWS:
+        x = F.pad(x, (0, 0, 0, _PAD_ROWS - rows))
+    h = torch.tanh(torch.matmul(x, dense_wt) + dense_b)
+    out = torch.matmul(h, out_wt) + out_b
+    if 0 < rows < _PAD_ROWS:
+        out = out[:rows]
+    return out
+
+
 def pad_row_count_to_bucket(rows: list[int]) -> tuple[list[int], int]:
     n = len(rows)
     if n <= 1:
@@ -549,6 +567,7 @@ class SpyreEncoder:
             _verified(_mean_pool_row_mask_mul, "mean_mask") if self._compiled else _mean_pool_row_mask_mul
         )
         self._mean_reduce_fns: dict[tuple[int, int], object] = {}
+        self._head_fns: dict[int, object] = {}
         self.stats = {"steps": 0, "rect_steps": 0, "split_steps": 0}
         self._zero_types: dict[int, torch.Tensor] = {}
         self._timing = (
@@ -625,7 +644,19 @@ class SpyreEncoder:
                         wg += [self._to_dev(ws[i][sl].t()), self._to_dev(bs[i][sl] if bs[i] is not None else None)]
                     wg.append(self._to_dev(wo_t[g * rows : (g + 1) * rows]))
                 self.group_weights.append(tuple(wg))
-        # Classification head stays on the host in fp32 (see _classify).
+        # Classifier heads run on the card in fp16 (upstream prepare_fp32_head_for_spyre +
+        # SpyreRobertaClassificationHead); SGLANG_SPYRE_ENCODER_HOST_HEAD=1 keeps the host
+        # fp32 head as the correctness baseline.
+        self.head = None
+        if self.kind != "embed" and os.environ.get("SGLANG_SPYRE_ENCODER_HOST_HEAD") != "1":
+            if self.kind == "roberta_cls":
+                dense, out_proj = self.model.classifier.dense, self.model.classifier.out_proj
+            else:
+                dense, out_proj = self.model.bert.pooler.dense, self.model.classifier
+            self.head = (
+                self._to_dev(dense.weight.data.t()), self._to_dev(dense.bias.data),
+                self._to_dev(out_proj.weight.data.t()), self._to_dev(out_proj.bias.data),
+            )
 
     # -- step --------------------------------------------------------------
 
@@ -690,9 +721,18 @@ class SpyreEncoder:
 
         idx, n = pad_row_count_to_bucket(rows)
         if h.device.type != "spyre":
-            return h.index_select(0, torch.tensor(idx, dtype=torch.long))[:n]
-        out = torch.index_select(h, 0, convert(torch.tensor(idx, dtype=torch.int32), h.device))
-        return convert(out, "cpu")[:n]
+            out = h.index_select(0, torch.tensor(idx, dtype=torch.long))
+        else:
+            out = torch.index_select(h, 0, convert(torch.tensor(idx, dtype=torch.int32), h.device))
+        if self.head is not None:
+            # The head sees the bucket-padded rows (SpyreSequencePooler), trimmed after.
+            key = out.shape[0]
+            fn = self._head_fns.get(key)
+            if fn is None:
+                fn = _verified(_cls_head_kernel, f"cls_head_{key}") if self._compiled else _cls_head_kernel
+                self._head_fns[key] = fn
+            out = fn(out, *self.head)
+        return (convert(out, "cpu") if out.device.type == "spyre" else out)[:n]
 
     def _mean_rows(self, h, lens: list[int], extent: int):
         from sglang_spyre_backend.custom_ops.utils import convert
@@ -832,11 +872,15 @@ class SpyreEncoder:
                 else:
                     pooled = F.normalize(pooled, p=2, dim=-1)
             return EmbeddingPoolerOutput(embeddings=pooled)
+        if self.head is not None:  # logits from the card head
+            return EmbeddingPoolerOutput(
+                embeddings=self.model.pooler.default_activation_function(pooled).squeeze(-1)
+            )
         return EmbeddingPoolerOutput(embeddings=self._classify(pooled))
 
     def _classify(self, cls_rows: torch.Tensor) -> torch.Tensor:
-        """Sequence-classification head on the CLS rows, on the host in fp32 (upstream's
-        ``run_pooling_tail_on_cpu`` form). The activation is SGLang's cross-encoder one."""
+        """Host fp32 classification head on the CLS rows (``SGLANG_SPYRE_ENCODER_HOST_HEAD=1``,
+        upstream's ``run_pooling_tail_on_cpu`` form). The activation is SGLang's cross-encoder one."""
         m = self.model
         x = cls_rows.float()
         if self.kind == "roberta_cls":
