@@ -1,0 +1,61 @@
+"""Profile one long multimodal prefill on Spyre (the mm serve recipe's shape: ~8k text tokens + one
+2048x2048 image), SGLang engine at the serve config. Request 1 warms every chunk shape; request 2's
+extend forwards are profiled (SPYRE_TORCH_PROF=<dir>:<skip>:<count>, SPYRE_TORCH_PROF_MODE=extend).
+
+usage: python vision_mm_prefill_profile.py <model> <ref json for the chat prompt> <out dir>
+env:   E2E_TP (2), MM_TEXT_TOKENS (8192)
+"""
+
+import json
+import os
+import random
+import sys
+import time
+
+TP = int(os.environ.get("E2E_TP", "2"))
+for k, v in dict(TORCH_DEVICE_BACKEND_AUTOLOAD="0", RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1",
+                 SGLANG_FORCE_DEVICE_SPYRE="1", SGLANG_SPYRE_VISION="1").items():
+    os.environ.setdefault(k, v)
+
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+
+def main():
+    sys.path.insert(0, os.path.dirname(__file__))
+    from sglang_vision_e2e import _allow_spyre_gemma4_backends
+
+    import sglang as sgl
+
+    _allow_spyre_gemma4_backends()
+    model, ref_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    os.makedirs(out, exist_ok=True)
+    n_text = int(os.environ.get("MM_TEXT_TOKENS", "8192"))
+    os.environ["SPYRE_TORCH_PROF"] = f"{out}:{os.environ.get('PROF_SKIP', '17')}:{os.environ.get('PROF_COUNT', '17')}"
+    os.environ["SPYRE_TORCH_PROF_MODE"] = "extend"
+    engine = sgl.Engine(
+        model_path=model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
+        context_length=32768, max_total_tokens=65536, max_running_requests=4, chunked_prefill_size=512,
+        disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level="warning",
+    )
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model)
+    rng = random.Random(0)
+    filler = tok.decode([rng.randrange(1000, 200000) for _ in range(n_text)])
+    prompt = json.load(open(ref_path))["prompt"].replace("Describe this image in one sentence.", filler)
+    img = os.path.join(out, "random_2048.png")
+    Image.fromarray(np.random.RandomState(0).randint(0, 255, (2048, 2048, 3), dtype=np.uint8)).save(img)
+    res = []
+    for rep in range(2):
+        t0 = time.time()
+        o = engine.generate(prompt=prompt, image_data=[img], sampling_params={"max_new_tokens": 8, "temperature": 0.0,
+                                                                              "ignore_eos": True})
+        res.append(dict(rep=rep, seconds=time.time() - t0, prompt_tokens=o["meta_info"]["prompt_tokens"]))
+        print("MMPROF", json.dumps(res[-1]), flush=True)
+    engine.shutdown()
+    print("MMPROF_DONE", json.dumps(res))
+
+
+if __name__ == "__main__":
+    main()
