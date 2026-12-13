@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--target", default=TARGET)
     ap.add_argument("--draft", default=DRAFT)
     ap.add_argument("--context-length", type=int, default=512)
+    ap.add_argument("--logprobs", action="store_true", help="top-2 logprobs per output token (near-tie evidence)")
     a = ap.parse_args()
     for k, v in dict(TORCH_DEVICE_BACKEND_AUTOLOAD="0", RANK="0", WORLD_SIZE="1", LOCAL_RANK="0",
                      LOCAL_WORLD_SIZE="1", SGLANG_FORCE_DEVICE_SPYRE="1").items():
@@ -53,8 +54,12 @@ def main():
 
     def gen(ids, n):
         t = time.perf_counter()
+        extra = dict(return_logprob=True, top_logprobs_num=2) if a.logprobs and n > 1 else {}
         out = engine.generate(input_ids=ids, sampling_params=dict(temperature=0.0, ignore_eos=True,
-                                                                   max_new_tokens=n))
+                                                                   max_new_tokens=n), **extra)
+        if extra:
+            top = (out.get("meta_info") or {}).get("output_top_logprobs") or []
+            gen.top2 = [[[float(lp), int(tok)] for lp, tok, *_ in step] if step else None for step in top]
         return time.perf_counter() - t, list(out.get("output_ids") or [])
 
     rows = []
@@ -73,6 +78,8 @@ def main():
                        rounds=len(acc), accept_len=(sum(acc) / len(acc)) if acc else None,
                        mean_round_ms=(sum(r["ms"] for r in rr) / len(rr)) if rr else None,
                        mean_draft_ms=(sum(r.get("draft_ms", 0) for r in rr) / len(rr)) if rr else None)
+            if a.logprobs:
+                row["top2"] = getattr(gen, "top2", None)
             rows.append(row)
             print(json.dumps({k: v for k, v in row.items() if k != "output_ids"}), flush=True)
     finally:
