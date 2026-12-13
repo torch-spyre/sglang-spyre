@@ -140,3 +140,16 @@ def test_cls_head_kernel_matches_hf_roberta_head():
         )
         ref = head(x[:, None, :])  # takes features[:, 0, :]
         torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_deferred_embeddings_through_overlap_result():
+    from sglang.srt.managers.utils import EmbeddingBatchResult
+
+    enc.install_overlap_result()
+    rows = torch.randn(4, 8)
+    d = enc._DeferredEmbeddings([(rows, 3)], lambda x: torch.nn.functional.normalize(x, dim=-1))
+    result = EmbeddingBatchResult(embeddings=d)
+    result.copy_to_cpu()
+    assert result.copy_done is d and result.embeddings is d
+    result.copy_done.synchronize()
+    torch.testing.assert_close(result.embeddings, torch.nn.functional.normalize(rows[:3], dim=-1))

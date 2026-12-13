@@ -571,7 +571,17 @@ class SpyreEncoder:
         self._mean_reduce_fns: dict[tuple[int, int], object] = {}
         self._head_fns: dict[int, object] = {}
         self.stats = {"steps": 0, "rect_steps": 0, "split_steps": 0}
+        # SGLANG_SPYRE_ENCODER_OVERLAP=1 (platform leaves SGLang's overlap scheduler on): the
+        # pooled rows of step N are fetched while step N+1 runs (see forward / flush).
+        self.overlap = not bool(getattr(args, "disable_overlap_schedule", True))
+        self._pending = None
+        if self.overlap:
+            install_overlap_result()
+            logger.info("Spyre encoder: overlap scheduling, pooled rows fetched one step late")
         self._zero_types: dict[int, torch.Tensor] = {}
+        self._pos_cache: dict = {}
+        self._mask_cache: dict = {}
+        self._idx_cache: dict = {}
         self._timing = (
             dict(prep=0.0, body=0.0, pool=0.0, gap=0.0, start=0.0, last_end=0.0, n=0, passes=0)
             if os.environ.get("SGLANG_SPYRE_ENCODER_TIMING") == "1" else None
@@ -689,7 +699,19 @@ class SpyreEncoder:
             start = end - 1
         return out
 
-    def _body(self, ids, pos, types, mask):
+    def _resident(self, cache: dict, key, host: torch.Tensor) -> torch.Tensor:
+        from sglang_spyre_backend.custom_ops.utils import convert
+
+        hit = cache.get(key)
+        if hit is not None and torch.equal(hit[0], host):
+            return hit[1]
+        if len(cache) >= 4096:
+            cache.clear()
+        dev = convert(host, device=self.device)
+        cache[key] = (host, dev)
+        return dev
+
+    def _body(self, ids, pos, types, mask, mask_key=None):
         from sglang_spyre_backend.custom_ops.utils import convert
 
         dev = self.device
@@ -705,8 +727,12 @@ class SpyreEncoder:
         elif dev.type == "spyre":
             types = convert(types, device=dev)
         if dev.type == "spyre":
-            ids, pos = convert(ids, device=dev), convert(pos, device=dev)
-            mask = convert(mask, device=dev)
+            ids = convert(ids, device=dev)
+            # Positions are the same arange per lane for every batch on a rectangle, and masks
+            # repeat with the lengths: keep both resident instead of a copy-up per step (the
+            # values are identical, so numerics are unchanged). The host tensor is the key check.
+            pos = self._resident(self._pos_cache, (pos.numel(), mask.shape[-1]), pos)
+            mask = self._resident(self._mask_cache, (mask.shape[0], mask.shape[-1], mask_key), mask)
         h = self._embed_fn(ids, pos, types, self.word, self.pos_table, self.type_table, *self.emb_ln, self.eps)
         rect = (mask.shape[-1], mask.shape[0])
         grouped = (rect[1], rect[0]) in self.group_rects
@@ -723,14 +749,14 @@ class SpyreEncoder:
                 h = fn(h, mask, w, self.num_heads, self.head_size, self.scale, self.eps, self.act)
         return h, mask
 
-    def _select_rows(self, h, rows: list[int]):
+    def _select_rows(self, h, rows: list[int], to_host: bool = True):
         from sglang_spyre_backend.custom_ops.utils import convert
 
         idx, n = pad_row_count_to_bucket(rows)
         if h.device.type != "spyre":
             out = h.index_select(0, torch.tensor(idx, dtype=torch.long))
         else:
-            out = torch.index_select(h, 0, convert(torch.tensor(idx, dtype=torch.int32), h.device))
+            out = torch.index_select(h, 0, self._resident(self._idx_cache, tuple(idx), torch.tensor(idx, dtype=torch.int32)))
         if self.head is not None:
             # The head sees the bucket-padded rows (SpyreSequencePooler), trimmed after.
             key = out.shape[0]
@@ -739,9 +765,11 @@ class SpyreEncoder:
                 fn = _verified(_cls_head_kernel, f"cls_head_{key}") if self._compiled else _cls_head_kernel
                 self._head_fns[key] = fn
             out = fn(out, *self.head)
+        if not to_host:
+            return out, n
         return (convert(out, "cpu") if out.device.type == "spyre" else out)[:n]
 
-    def _mean_rows(self, h, lens: list[int], extent: int):
+    def _mean_rows(self, h, lens: list[int], extent: int, to_host: bool = True):
         from sglang_spyre_backend.custom_ops.utils import convert
 
         lanes = h.shape[0] // extent
@@ -754,7 +782,9 @@ class SpyreEncoder:
         row_mask = (cols.unsqueeze(0) < lane_lens.unsqueeze(1)).reshape(-1, 1).to(self.dtype)
         lens_t = bucket_lens.clamp(min=1).to(torch.float32).unsqueeze(1)
         if h.device.type == "spyre":
-            row_mask, lens_t = convert(row_mask, h.device), convert(lens_t, h.device)
+            mkey = (extent, lanes, tuple(lens))
+            row_mask = self._resident(self._mask_cache, ("mean_rows", *mkey), row_mask)
+            lens_t = self._resident(self._mask_cache, ("mean_lens", *mkey), lens_t)
         prod = self._mask_mul(h, row_mask).clone()
         key = (extent, int(lens_t.shape[0]))
         reduce = self._mean_reduce_fns.get(key)
@@ -765,11 +795,13 @@ class SpyreEncoder:
             )
             self._mean_reduce_fns[key] = reduce
         pooled = reduce(prod, lens_t, extent)
+        if not to_host:
+            return pooled, n
         return convert(pooled, "cpu")[:n] if pooled.device.type == "spyre" else pooled[:n]
 
     @torch.no_grad()
     def run(self, input_ids: torch.Tensor, positions: torch.Tensor, query_lens: Sequence[int],
-            token_type_ids: torch.Tensor | None = None) -> torch.Tensor:
+            token_type_ids: torch.Tensor | None = None, defer: bool = False):
         """Pooled ``[num_reqs, hidden]`` fp32 on the host (pre-normalisation, pre-head)."""
         t0_ = time.perf_counter()
         if self._timing is not None:
@@ -803,13 +835,13 @@ class SpyreEncoder:
             kv_lens = list(lens) + [1] * (width - len(lens))
             mask = encoder_key_pad_mask(extent, kv_lens, self.dtype)
             t1_ = time.perf_counter()
-            h, _ = self._body(ids, pos, types, mask)
+            h, _ = self._body(ids, pos, types, mask, tuple(kv_lens))
             t2_ = time.perf_counter()
             if self.pooling == "MEAN" and self.kind == "embed":
-                pooled = self._mean_rows(h, lens, extent)
+                pooled = self._mean_rows(h, lens, extent, to_host=not defer)
             else:
-                pooled = self._select_rows(h, [i * extent for i in range(len(lens))])
-            pooled_parts.append(pooled.float())
+                pooled = self._select_rows(h, [i * extent for i in range(len(lens))], to_host=not defer)
+            pooled_parts.append(pooled if defer else pooled.float())
             if self._timing is not None:
                 t3_ = time.perf_counter()
                 self._timing["prep"] += t1_ - t0_
@@ -818,6 +850,8 @@ class SpyreEncoder:
                 t0_ = t3_
         if self._timing is not None:
             self._report_timing(len(steps))
+        if defer:
+            return pooled_parts  # [(device rows, real count)], fetched by _DeferredEmbeddings
         return torch.cat(pooled_parts, 0)
 
     def _install_scheduler_timers(self) -> None:
@@ -828,11 +862,18 @@ class SpyreEncoder:
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.model_runner import ModelRunner
 
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.schedule_policy import PrefillAdder, SchedulePolicy
+
         t = self._timing
         targets = [
             (Scheduler, "ingest_requests"), (Scheduler, "get_next_batch_to_run"),
-            (Scheduler, "process_batch_result"), (ModelRunner, "forward"),
+            (Scheduler, "get_new_batch_prefill"), (SchedulePolicy, "calc_priority"),
+            (PrefillAdder, "add_one_req"), (ScheduleBatch, "prepare_for_extend"),
+            (ScheduleBatch, "filter_batch"), (Scheduler, "process_batch_result"),
+            (ModelRunner, "forward"),
         ]
+        targets = [(c, n) for c, n in targets if callable(getattr(c, n, None))]
         for cls, name in targets:
             fn = getattr(cls, name)
             key = f"{cls.__name__}.{name}"
@@ -913,23 +954,41 @@ class SpyreEncoder:
         if prefixes is not None and any(prefixes):
             raise ValueError("Spyre encoder requires whole prompts (no cached prefix)")
         types = getattr(forward_batch, "token_type_ids", None)
+        if self.overlap:
+            # Overlap scheduling: fetch the previous step's rows before launching this one (a copy
+            # issued after the launches would queue behind them), and hand SGLang this step's rows
+            # still on the card; its copy_done.synchronize() (or the next forward) fetches them.
+            self.flush()
+            parts = self.run(input_ids.cpu(), positions.cpu(), lens,
+                             types.cpu() if types is not None else None, defer=True)
+            dims = forward_batch.dimensions
+            self._pending = _DeferredEmbeddings(parts, lambda pooled: self._finish(pooled, dims))
+            return EmbeddingPoolerOutput(embeddings=self._pending)
         pooled = self.run(input_ids.cpu(), positions.cpu(), lens, types.cpu() if types is not None else None)
+        return EmbeddingPoolerOutput(embeddings=self._finish(pooled, forward_batch.dimensions))
+
+    def flush(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            pending.synchronize()
+
+    def _finish(self, pooled: torch.Tensor, dimensions):
+        """Host tail on the fetched fp32 rows: Matryoshka trim + L2 (embeddings) or the activation."""
         if self.kind == "embed":
-            if forward_batch.dimensions is not None and len(set(forward_batch.dimensions)) == 1:
-                pooled = pooled[..., : forward_batch.dimensions[0]]
-            elif forward_batch.dimensions is not None:
-                pooled = [p[:d] for p, d in zip(pooled, forward_batch.dimensions)]
+            if dimensions is not None and len(set(dimensions)) == 1:
+                pooled = pooled[..., : dimensions[0]]
+                pooled = pooled[..., : dimensions[0]]
+            elif dimensions is not None:
+                pooled = [p[:d] for p, d in zip(pooled, dimensions)]
             if self.normalize:
                 if isinstance(pooled, list):
                     pooled = [F.normalize(p, p=2, dim=-1) for p in pooled]
                 else:
                     pooled = F.normalize(pooled, p=2, dim=-1)
-            return EmbeddingPoolerOutput(embeddings=pooled)
+            return pooled
         if self.head is not None:  # logits from the card head
-            return EmbeddingPoolerOutput(
-                embeddings=self.model.pooler.default_activation_function(pooled).squeeze(-1)
-            )
-        return EmbeddingPoolerOutput(embeddings=self._classify(pooled))
+            return self.model.pooler.default_activation_function(pooled).squeeze(-1)
+        return self._classify(pooled)
 
     def _classify(self, cls_rows: torch.Tensor) -> torch.Tensor:
         """Host fp32 classification head on the CLS rows (``SGLANG_SPYRE_ENCODER_HOST_HEAD=1``,
@@ -945,6 +1004,55 @@ class SpyreEncoder:
             x = torch.tanh(F.linear(x, pooler.dense.weight.float(), pooler.dense.bias.float()))
             x = F.linear(x, m.classifier.weight.float(), m.classifier.bias.float())
         return m.pooler.default_activation_function(x).squeeze(-1)
+
+
+class _DeferredEmbeddings:
+    """A step's pooled rows still on the card, standing in for ``EmbeddingBatchResult.embeddings``
+    and its ``copy_done`` under SGLang's overlap scheduler (``install_overlap_result``)."""
+
+    def __init__(self, parts, finish):
+        self.parts, self.finish = parts, finish
+        self.value = None
+        self.result = None
+
+    def synchronize(self):
+        if self.value is None:
+            from sglang_spyre_backend.custom_ops.utils import convert
+
+            rows = [
+                (convert(t, "cpu") if t.device.type == "spyre" else t)[:n].float() for t, n in self.parts
+            ]
+            self.value = self.finish(torch.cat(rows, 0))
+            self.parts = None
+        if self.result is not None:
+            self.result.embeddings = self.value
+        return self.value
+
+    def record(self):
+        pass
+
+    def query(self):
+        return self.value is not None
+
+
+def install_overlap_result() -> None:
+    """``EmbeddingBatchResult.copy_to_cpu`` passes a deferred result through as its own
+    ``copy_done``: ``process_batch_result`` synchronizes it, which fetches the rows."""
+    from sglang.srt.managers.utils import EmbeddingBatchResult
+
+    orig = EmbeddingBatchResult.copy_to_cpu
+    if getattr(orig, "_spyre_deferred", False):
+        return
+
+    def copy_to_cpu(self):
+        if isinstance(self.embeddings, _DeferredEmbeddings):
+            self.embeddings.result = self
+            self.copy_done = self.embeddings
+            return None
+        return orig(self)
+
+    copy_to_cpu._spyre_deferred = True
+    EmbeddingBatchResult.copy_to_cpu = copy_to_cpu
 
 
 def prepare_encoder(model, runner, device: torch.device | None = None) -> SpyreEncoder:
@@ -1021,9 +1129,15 @@ def apply_encoder_server_defaults(server_args) -> None:
     server_args.disable_radix_cache = True
     if getattr(server_args, "max_running_requests", None) is None:
         server_args.max_running_requests = pooling_default_max_num_seqs(ctx)
+    # The encoder keeps no KV cache, so pages only cost admission: SGLang charges each prefill
+    # its page-ceiled length and rejects one that reaches the remaining budget (>=), which at
+    # page 128 runs two 226/256-token prompts as two steps where vLLM batches them. Page 1 and
+    # a budget of R + 1 admit exactly vLLM's set (sum <= max-num-batched-tokens).
+    if getattr(server_args, "page_size", None) is None:
+        server_args.page_size = 1
     budget = max(_align_up_pow2(ctx), POOLING_FAST_BODY_ROWS)
     if getattr(server_args, "max_prefill_tokens", None) in (None, 16384):
-        server_args.max_prefill_tokens = budget
+        server_args.max_prefill_tokens = budget + 1
     if getattr(server_args, "max_total_tokens", None) is None:
         server_args.max_total_tokens = 4 * budget
 
