@@ -78,6 +78,11 @@ def install() -> None:
         orig_init(self, config, quant_config=quant_config, prefix=prefix)
         enc = SpyrePixtralVisionEncoder(config, dtype=torch.float16)
         enc._spyre_pixtral = True
+        # Llava's pad_input_ids defers to the tower's when it has one (SGLang's PixtralHFVisionModel:
+        # one pad value per image token); without it Llava's own path reads config.image_size.
+        from sglang.srt.managers.mm_utils import pad_mm_tokens
+
+        enc.pad_input_ids = pad_mm_tokens
         self.vision_tower = enc
         self.multi_modal_projector = None
         self.language_model.model.embed_tokens._spyre_host_merge = True
