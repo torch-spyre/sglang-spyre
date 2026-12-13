@@ -149,6 +149,9 @@ def main() -> int:
     if spyre:
         torch.spyre.set_device(0)
         device = torch.device("spyre")
+        # The runtime context starts at the first transfer (serving: the weight load); a layout-ed
+        # torch.empty as the first device op fails with "RuntimeContext not created".
+        torch.zeros(64, dtype=torch.float16).to(device).cpu()
     else:
         device = torch.device("cpu")
 
