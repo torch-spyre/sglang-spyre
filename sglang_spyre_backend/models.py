@@ -307,6 +307,11 @@ def post_load(model: torch.nn.Module) -> None:
                 "gemma-4 MoE checkpoint, but no decoder layer exposes `moe`: SGLang has "
                 "moved it; update configure_gemma4_moe_layers."
             )
+        if os.environ.get("SPYRE_MOE_IN_GRAPH", "1") == "1":
+            # The in-graph expert loop is a for_each_tile scan whose while_loop lowering reads the
+            # loop index with .item(); the block graphs compile without fullgraph, which then needs
+            # capture_scalar_outputs (spyre-inference model_wrapper.py embed_multimodal, same reason).
+            torch._dynamo.config.capture_scalar_outputs = True
         for decoder in layers:
             moe = getattr(decoder, "moe", None)
             if moe is not None and getattr(moe, "_spyre_moe", False):
