@@ -12,7 +12,7 @@ import json
 import sys
 
 # The campaign's near-tie rule: a divergence is fp16 noise when the reference's top-1 - top-2 gap is
-# <= 0.125 nats (4 fp16 ULP of a logit) and the candidate picked the reference's 2nd choice.
+# <= 0.125 nats (4 fp16 ULP of a logit) and the candidate is one of the reference's top-2.
 NEAR_TIE_NATS = 0.125
 
 
@@ -53,10 +53,13 @@ def main(paths):
                     continue
                 top = r["top2"][k] or []
                 gap = top[0][0] - top[1][0] if len(top) > 1 else float("inf")
-                tie = gap <= NEAR_TIE_NATS and len(top) > 1 and top[1][1] == ib[k]
+                # The candidate must be one of the reference's top-2 (on an exact tie the reference's own pick
+                # can be listed second).
+                in_top2 = ib[k] in [t for _, t in top[:2]]
+                tie = gap <= NEAR_TIE_NATS and in_top2
                 bad += not tie
                 print(f"{path}: {key} diverges at token {k}/{len(ia)}: ref gap {gap:.4f} nats, "
-                      f"cand = ref 2nd choice {len(top) > 1 and top[1][1] == ib[k]} -> {'near-tie' if tie else 'REAL'}")
+                      f"cand in ref top-2 {in_top2} -> {'near-tie' if tie else 'REAL'}")
                 continue
             a, b = _text(r), _text(c)
             if a == b:
