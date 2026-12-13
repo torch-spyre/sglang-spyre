@@ -162,6 +162,12 @@ def activate():
         os.environ.setdefault("LOCAL_RANK", "0")
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
 
+        # spyre-inference 3e880fc __init__.register (#1636): on a PF device the hazard tracker with
+        # completed-read tracking is preferred; flex/torch-spyre read these when the runtime starts.
+        if os.environ.get("FLEX_DEVICE") == "PF":
+            for name in ("SPYRE_HAZARD_TRACKER", "SPYRE_HAZARD_COMPLETED_READS"):
+                os.environ.setdefault(name, "1")
+
         _flash_attn_probe_compat()
 
         # spyre-inference's configure_threading (#678, #1254): clamp the CPU thread
