@@ -70,14 +70,15 @@ def main():
             out = engine.generate(
                 prompt=ref["prompt"], image_data=[os.path.abspath(img)],
                 sampling_params={"max_new_tokens": MAX_NEW, "temperature": 0.0},
-                return_logprob=True, top_logprobs_num=10,
+                return_logprob=True, top_logprobs_num=10, logprob_start_len=0 if rep == 0 else -1,
             )
             dt = time.time() - t1
             meta = out["meta_info"]
             gen_ids = [t[1] for t in meta["output_token_logprobs"]]
             tops = meta["output_top_logprobs"]
             rec = dict(image=os.path.basename(img), rep=rep, text=out["text"], seconds=dt,
-                       prompt_tokens=meta.get("prompt_tokens"), ids=gen_ids)
+                       prompt_tokens=meta.get("prompt_tokens"), ids=gen_ids,
+                   prompt_ids=[t[1] for t in meta.get("input_token_logprobs") or []] if rep == 0 else None)
             for mode in ("causal", "bidir"):
                 r = load_ref(img, mode)
                 if r is None:
