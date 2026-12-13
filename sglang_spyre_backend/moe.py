@@ -511,6 +511,8 @@ def _chunk_pool_alias(pool: torch.Tensor, chunks: int) -> torch.Tensor:
     from torch_spyre import _C
     from torch_spyre._C import SpyreTensorLayout, get_device_dtype
 
+    from sglang_spyre_backend.ops.layout import device_layout
+
     experts, contract, free = pool.shape
     if contract % chunks:
         raise ValueError(f"gate/up contract dim {contract} must divide into {chunks} chunks")
@@ -518,15 +520,19 @@ def _chunk_pool_alias(pool: torch.Tensor, chunks: int) -> torch.Tensor:
     device_dtype = get_device_dtype(pool.dtype)
     _check_pool_layout(
         pool,
-        SpyreTensorLayout(
-            [experts, contract, free // eps, eps], [contract * free, free, eps, 1], device_dtype
+        device_layout(
+            [experts, contract, free // eps, eps],
+            [contract * free, free, eps, 1],
+            device_dtype,
+            {(0,): experts, (1,): contract, (2, 3): free},
         ),
     )
     c4 = contract // chunks
-    layout = SpyreTensorLayout(
+    layout = device_layout(
         [experts * chunks, c4, free // eps, eps],
         [c4 * free, free, eps, 1],
         device_dtype,
+        {(0,): experts * chunks, (1,): c4, (2, 3): free},
     )
     return _C.reinterpret_tensor_with_layout(
         pool,

@@ -54,6 +54,7 @@ from sglang_spyre_backend.ops.batched_decode_head_major import (
 from sglang_spyre_backend.ops.layout import (
     INT32_ELEMS_PER_STICK,
     head_major_kv_layout,
+    layout_takes_valid_elements,
     temporary_chunk_major_page_index_layout,
 )
 from sglang_spyre_backend.ops.page_attn_head_major_decode import (
@@ -799,9 +800,11 @@ class SpyreHeadMajorAttention:
             torch.empty(shape, dtype=dtype, device=device, device_layout=layout)
             for _ in range(2)
         ]
-        # Zeroed on the device (#1375); through a byte view for a float8 cache.
+        # Zeroed on the device (#1375). spyre-inference c17e111 (#1686): the torch-spyre of the 51cf3c5 bundle
+        # zeroes fp8 directly and rejects a dtype view; the older one needs the byte view for fp8.
+        byte_view = dtype == torch.float8_e4m3fn and not layout_takes_valid_elements()
         for p in pages:
-            p.view(torch.uint8).zero_()
+            (p.view(torch.uint8) if byte_view else p).zero_()
         return SpyrePagedKVCache(*pages)
 
     def staging_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:

@@ -1100,8 +1100,10 @@ def _cache_position_first(shape, dtype, device, init=None):
     b, nkv, L, hd = shape
     eps = SpyreTensorLayout(list(shape), dtype).elems_per_stick()
     sticks = (hd + eps - 1) // eps
-    stl = SpyreTensorLayout(device_size=[L, nkv, sticks, b, eps],
-                            stride_map=[hd, L * hd, eps, nkv * L * hd, 1], device_dtype=get_device_dtype(dtype))
+    from sglang_spyre_backend.ops.layout import device_layout
+
+    stl = device_layout([L, nkv, sticks, b, eps], [hd, L * hd, eps, nkv * L * hd, 1], get_device_dtype(dtype),
+                        {(0,): L, (1,): nkv, (3,): b, (2, 4): hd})
     if init is not None:
         return init.to(device, dtype=dtype, device_layout=stl)  # Tensor.to takes the layout (custom_ops.convert)
     cache = torch.empty(shape, device=device, device_layout=stl, dtype=dtype)
