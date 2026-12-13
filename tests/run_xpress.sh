@@ -20,7 +20,7 @@ EXTRA="--new ${NEW:-128}"; [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"; [
 CASES=${CASES:-$SRC/tests/data/xpress_cases.json}
 if [ "$LEG" = si ]; then
   export SPYRE_ATTN_QUERY_BUCKETS=1,16,64 VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-/tmp/xpress-vllm}
-  CMD="$SI/.venv/bin/python $SRC/tests/xpress_bench_spyre_inference.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"
+  CMD="${SIPY:-$SI/.venv/bin/python} $SRC/tests/xpress_bench_spyre_inference.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"
 else
   export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=$SRC SPYRE_DEVICE_LM_HEAD=1 SPYRE_XPRESS_TOPC=${TOPC:-128}
   CMD="$PY $SRC/tests/xpress_bench.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"
