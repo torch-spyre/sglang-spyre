@@ -576,6 +576,11 @@ class SpyreEncoder:
             dict(prep=0.0, body=0.0, pool=0.0, gap=0.0, start=0.0, last_end=0.0, n=0, passes=0)
             if os.environ.get("SGLANG_SPYRE_ENCODER_TIMING") == "1" else None
         )
+        if self._timing is not None:
+            try:
+                self._install_scheduler_timers()
+            except Exception as e:  # noqa: BLE001 (diagnostics only)
+                logger.warning("scheduler timers not installed: %r", e)
 
     # -- weights -----------------------------------------------------------
 
@@ -815,6 +820,49 @@ class SpyreEncoder:
             self._report_timing(len(steps))
         return torch.cat(pooled_parts, 0)
 
+    def _install_scheduler_timers(self) -> None:
+        """``SGLANG_SPYRE_ENCODER_TIMING=1``: time the SGLang scheduler stages between forwards."""
+        import functools
+
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        t = self._timing
+        targets = [
+            (Scheduler, "ingest_requests"), (Scheduler, "get_next_batch_to_run"),
+            (Scheduler, "process_batch_result"), (ModelRunner, "forward"),
+        ]
+        for cls, name in targets:
+            fn = getattr(cls, name)
+            key = f"{cls.__name__}.{name}"
+            t[key] = 0.0
+
+            def wrap(fn=fn, key=key):
+                @functools.wraps(fn)
+                def run(*a, **k):
+                    t0 = time.perf_counter()
+                    try:
+                        return fn(*a, **k)
+                    finally:
+                        t[key] += time.perf_counter() - t0
+                return run
+
+            setattr(cls, name, wrap())
+        init = ForwardBatch.init_new.__func__
+        t["ForwardBatch.init_new"] = 0.0
+
+        @functools.wraps(init)
+        def init_new(cls, *a, **k):
+            t0 = time.perf_counter()
+            try:
+                return init(cls, *a, **k)
+            finally:
+                t["ForwardBatch.init_new"] += time.perf_counter() - t0
+
+        ForwardBatch.init_new = classmethod(init_new)
+        self._timer_keys = [f"{c.__name__}.{n}" for c, n in targets] + ["ForwardBatch.init_new"]
+
     def _report_timing(self, passes: int) -> None:
         t = self._timing
         now = time.perf_counter()
@@ -830,7 +878,10 @@ class SpyreEncoder:
                 "pool+D2H %.2f, between forwards %.2f",
                 n, t["passes"], 1e3 * t["prep"] / n, 1e3 * t["body"] / n, 1e3 * t["pool"] / n, 1e3 * t["gap"] / n,
             )
-            for k in ("prep", "body", "pool", "gap"):
+            keys = getattr(self, "_timer_keys", [])
+            if keys:
+                logger.info("SGLang stages ms/step: %s", ", ".join(f"{k} {1e3 * t[k] / n:.2f}" for k in keys))
+            for k in ("prep", "body", "pool", "gap", *keys):
                 t[k] = 0.0
             t["n"] = t["passes"] = 0
 
