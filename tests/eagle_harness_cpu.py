@@ -240,7 +240,7 @@ def write_cost_profile(path: str, target: str, draft: str, *, tp_size: int = 1, 
 # --------------------------------------------------------------------------- host-pages Spyre backend
 
 
-def _host_convert(t, device=None, dtype=None, device_layout=None):
+def _host_convert(t, device=None, dtype=None, device_layout=None, dynamic=None):
     if t is None:
         return None
     if t.dtype == torch.int32:
@@ -250,16 +250,15 @@ def _host_convert(t, device=None, dtype=None, device_layout=None):
 
 @contextmanager
 def host_spyre_kernels():
-    """The Spyre paged attention kernels' Python page walk, eagerly on host pages (fp32), as
-    the card-free attention tests run them; the backend allocates its pages on the host."""
+    """The Spyre paged attention kernels, eagerly on host pages (fp32) through the Python tile
+    walk, as the card-free attention tests run them; the backend allocates its pages on the host."""
     from unittest.mock import patch
 
     from sglang_spyre_backend import attention as spyre_attn
     from sglang_spyre_backend import eagle_harness_port as port
     from sglang_spyre_backend import spyre_attention as sa
+    from sglang_spyre_backend import attn_select
     from sglang_spyre_backend.custom_ops import utils as cu
-    from sglang_spyre_backend.ops import batched_decode_head_major as bdhm
-    from sglang_spyre_backend.ops import tile_loop
 
     original_init = spyre_attn.SpyreAttentionBackend.__init__
 
@@ -268,21 +267,41 @@ def host_spyre_kernels():
         self.device = torch.device("cpu")
         self.model_dtype = torch.float32
 
-    patches = [
-        patch.object(tile_loop, "USE_FOR_EACH_TILE", False),
-        patch.object(bdhm, "USE_FOR_EACH_TILE", False),
-        patch.object(sa, "USE_FOR_EACH_TILE", False),
-        patch.object(sa, "_page_attn_prefill_compiled", sa.page_attn_head_major_prefill_kernel),
-        patch.object(sa, "_page_attn_decode_compiled", sa.page_attn_head_major_decode_kernel),
-        patch.object(sa, "_batched_decode_compiled", sa.batched_decode_head_major_kernel),
-        patch.object(sa, "_reshape_compiled", sa.reshape_and_cache_head_major_kernel),
-        patch.object(sa, "_run_with_capped_cores", lambda units, fn, *args: fn(*args)),
+    common = [
         patch.object(sa, "convert", _host_convert),
         patch.object(spyre_attn, "convert", _host_convert),
         patch.object(cu, "convert", _host_convert),
         patch.object(spyre_attn.SpyreAttentionBackend, "__init__", host_init),
-        patch.object(sa.SpyreHeadMajorAttention, "allocate_pages", staticmethod(_host_pages)),
     ]
+    if attn_select.legacy():  # the 0ccdbf6 path (attn_select.py): Python page walk, head-major kernels
+        from sglang_spyre_backend.ops import batched_decode_head_major as bdhm
+        from sglang_spyre_backend.ops import tile_loop
+
+        patches = [
+            patch.object(tile_loop, "USE_FOR_EACH_TILE", False),
+            patch.object(bdhm, "USE_FOR_EACH_TILE", False),
+            patch.object(sa, "USE_FOR_EACH_TILE", False),
+            patch.object(sa, "_page_attn_prefill_compiled", sa.page_attn_head_major_prefill_kernel),
+            patch.object(sa, "_page_attn_decode_compiled", sa.page_attn_head_major_decode_kernel),
+            patch.object(sa, "_batched_decode_compiled", sa.batched_decode_head_major_kernel),
+            patch.object(sa, "_reshape_compiled", sa.reshape_and_cache_head_major_kernel),
+            patch.object(sa, "_run_with_capped_cores", lambda units, fn, *args: fn(*args)),
+            patch.object(sa.SpyreHeadMajorAttention, "allocate_pages", staticmethod(_host_pages)),
+        ] + common
+    else:
+        from torch_spyre._inductor import wsr
+
+        from _attn_helpers import python_for_each_tile
+
+        patches = [
+            patch.object(wsr, "for_each_tile", python_for_each_tile),
+            patch.object(sa, "_page_attn_prefill_compiled", sa.page_attn_prefill),
+            patch.object(sa, "_batched_decode_compiled", sa.batched_decode),
+            patch.object(sa, "_scatter_rows_compiled", sa._scatter_rows_kernel),
+            patch.object(sa, "_reshape_compiled", sa.reshape_and_cache_kernel),
+            patch.object(sa, "_run_with_capped_cores", lambda units, fn, *args, **kw: fn(*args, **kw)),
+            patch.object(sa.SpyreAttentionImpl, "allocate_pages", staticmethod(_host_pages)),
+        ] + common
     for p in patches:
         p.start()
     try:

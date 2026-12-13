@@ -296,7 +296,7 @@ class DeviceLMHead:
         self._col_bias = None
         self.stats = {"device_rows": 0, "uploaded_rows": 0}
         self._orig_get_logits = logits_processor._get_logits
-        # eagle.9's LogitsProcessor has a greedy-token entry; SGLang 0.5.23's has only _get_logits.
+        # SGLang 0.5.23's LogitsProcessor has no _get_greedy_tokens (greedy sampling reads _get_logits).
         self._orig_greedy = getattr(logits_processor, "_get_greedy_tokens", None)
         logits_processor._get_logits = self.get_logits
         if self._orig_greedy is not None:

@@ -19,6 +19,13 @@ os.environ.setdefault("WORLD_SIZE", "1")
 os.environ.setdefault("LOCAL_RANK", "0")
 os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
 
+# Attention implementation gate (attn_select.py): the 3e880fc port, or the 0ccdbf6 legacy path on torch-spyre
+# builds without dynamic for_each_tile. Installed before any attention module can be imported; the choice itself
+# is made lazily at the first gated import.
+from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
+
+_attn_select.install()
+
 
 def _flash_attn_probe_compat() -> None:
     """SGLang 0.5.23 x transformers 5.23: SGLang's ``_patch_flash_attn_availability`` (hf_transformers_patches,
@@ -161,6 +168,12 @@ def activate():
         os.environ.setdefault("WORLD_SIZE", "1")
         os.environ.setdefault("LOCAL_RANK", "0")
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
+
+        # spyre-inference 3e880fc __init__.register (#1636): on a PF device the hazard tracker with
+        # completed-read tracking is preferred; flex/torch-spyre read these when the runtime starts.
+        if os.environ.get("FLEX_DEVICE") == "PF":
+            for name in ("SPYRE_HAZARD_TRACKER", "SPYRE_HAZARD_COMPLETED_READS"):
+                os.environ.setdefault(name, "1")
 
         _flash_attn_probe_compat()
 

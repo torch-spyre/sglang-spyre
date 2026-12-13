@@ -1,0 +1,32 @@
+# perf stream: upstream serve_granite33-8b_tp4_cics (defaults copied verbatim from
+# spyre-inference vllm-benchmarks/benchmarks/spyre/serve-tests.yaml @3e880fc (pf3)), plus a 20-prompt
+# greedy dev variant used for fast iteration and output-quality gating.
+defaults:
+  server_health_timeout: 1800
+  environment_variables:
+    DTLOG_LEVEL: error
+  server_parameters:
+    load-format: auto
+    max-num-seqs: 4
+    max-num-batched-tokens: 512
+    enable-prefix-caching: true
+  parameters:
+    dataset-name: custom
+    num-prompts: 100
+    custom-output-len: -1
+    ignore-eos: true
+    disable-shuffle: true
+    endpoint: /v1/completions
+    percentile-metrics: ttft,tpot,itl,e2el
+    metric-percentiles: 99,100
+    max-concurrency: 4
+
+tests:
+  - test_name: serve_granite33-8b_tp4_cics
+    server_health_timeout: 3600
+    server_parameters:
+      model: ibm-granite/granite-3.3-8b-instruct
+      tensor-parallel-size: 4
+      max-model-len: 8192
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}

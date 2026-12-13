@@ -68,15 +68,18 @@ boundary allows. Kernels are vendored unchanged; framework glue is rewritten
 only where vLLM types are involved.
 
 - **Attention** (`sglang_spyre_backend/ops/`, unchanged copies of
-  `spyre_inference/v1/attention/ops/`): the head-major paged KV cache, the
-  `for_each_tile` page walks, the per-sequence prefill and LX-resident decode
-  kernels, and the batched decode kernel that a single decoding sequence now
-  takes. `spyre_attention.py` ports the metadata builder (causal and padding
-  masks, sliding-window block skipping with per-bucket padding, logit
-  soft-capping, page-index and query-row tables, batched-decode metadata) and
-  the warmup recorder; `spyre_attn_bucketer.py` is the KV/query/batch bucketer.
+  `spyre_inference/v1/attention/ops/` at spyre-inference 3e880fc): the head-major
+  paged KV cache, the per-sequence prefill kernel with page groups, and the one
+  batched decode kernel every decode batch takes (shared block slots for up to
+  `max_num_seqs` sequences, grouped calls for jagged batches), both walking a
+  dynamic page / chunk count so one compiled kernel serves every context length.
+  `spyre_attention.py` ports the metadata builder (causal and padding masks,
+  sliding-window block skipping, logit soft-capping, sinks, page-index and
+  query-row tables, batched-decode metadata) and the warmup recorder;
+  `spyre_attn_bucketer.py` is the query/batch bucketer and page/chunk ranges.
   `attention.py` turns SGLang's `ForwardBatch` into the builder's input and
   keeps one builder per layer group (sliding window, KV heads, head size).
+  Needs torch-spyre 57f6bd95 or newer (dynamic `for_each_tile` trip counts).
 - **MoE** (`moe.py`, from `spyre_inference/moe.py`): the gathered and
   persistent expert kernels, fp32 routing reductions, one shared expert-weight
   copy for both, and the token-count switch between them. `models.py` ports the
@@ -157,19 +160,13 @@ Spyre while SGLang keeps host-side scheduling tensors on CPU.
 
 ## Verification and benchmark
 
-CPU tests (no card; two upstream kernel test files are ported unchanged):
+CPU tests (no card, but torch-spyre importable; the attention and bucketer test
+files are ported from spyre-inference 3e880fc):
 
 ```bash
-pytest -q tests/test_tile_loop.py tests/test_batched_decode_head_major.py \
-  tests/test_spyre_attention_builder.py tests/test_moe_routing.py \
-  tests/test_platform_ports.py tests/test_reuse_structure.py
-```
-
-On a Spyre pod with spyre-inference installed, the A/B test compares the
-vendored decode kernel with spyre-inference's own on identical inputs:
-
-```bash
-python tests/spyre_kernel_ab.py
+pytest -q tests/test_spyre_attn_bucketer.py tests/test_decode_grouping.py \
+  tests/test_batched_decode_entry_local.py tests/test_spyre_attention_builder.py \
+  tests/test_moe_routing.py tests/test_reuse_structure.py
 ```
 
 The SGLang-vs-vLLM comparison runs each framework in its own environment and
