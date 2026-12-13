@@ -41,16 +41,17 @@ bad_open() {  # any card opened that is not ours?
 }
 for i in $(seq 1440); do
   b=$(bad_open); [ -n "$b" ] && { echo "WRONG CARD OPENED: $b"; kill -9 -- -$SP; exit 6; }
-  curl -sf http://127.0.0.1:$PORT/health >/dev/null && break
+  curl -sf -m 10 http://127.0.0.1:$PORT/v1/models >/dev/null && break
   kill -0 $SP 2>/dev/null || break
   sleep 2
 done
-echo "health after $((i*2))s"; date
+# /v1/models, not /health: SGLang's /health runs a generation and fails after 20 s while it compiles.
+echo "ready after $((i*2))s"; date
 echo "sysfs enable after open: $(sysfs)"
 # (rank env: see the "device selection" lines; /proc/<pid>/environ of a setproctitle-renamed
 #  process like sglang::scheduler_TP0 is overwritten by the title and does not show it)
 grep -a "device selection" $OUT/server.log; grep -ao 'Opened: SEN:VFIO:TYPE1:[0-9a-f:.]*' $OUT/server.log | sort | uniq -c
-curl -sf http://127.0.0.1:$PORT/health >/dev/null || { echo SERVER_NOT_HEALTHY; tail -20 $OUT/server.log; kill -9 -- -$SP 2>/dev/null; exit 5; }
+curl -sf -m 30 http://127.0.0.1:$PORT/v1/models >/dev/null || { echo SERVER_NOT_HEALTHY; tail -20 $OUT/server.log; kill -9 -- -$SP 2>/dev/null; exit 5; }
 $SI/.venv/bin/vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:$PORT \
   --model $M --tokenizer $M --dataset-name random-mm --seed 0 --ignore-eos \
   --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 99,100 --max-concurrency 4 --num-prompts $NP --num-warmups ${WARMUPS:-8} \
