@@ -134,7 +134,13 @@ class _BodyBuckets:
                 positions = torch.nn.functional.pad(positions, (0, pad))
                 if isinstance(input_ids, torch.Tensor):
                     put(ids_at, torch.nn.functional.pad(input_ids, (0, pad)))
-            put(pos_at, positions.to(dtype=torch.int64).to(self.device))
+            if os.environ.get("SPYRE_NONBLOCKING_POSITIONS") == "1":
+                # Through convert: non-blocking like the other per-step uploads (spyre-inference #1682).
+                from sglang_spyre_backend.custom_ops.utils import convert
+
+                put(pos_at, convert(positions.to(dtype=torch.int64, copy=True), device=self.device))
+            else:
+                put(pos_at, positions.to(dtype=torch.int64).to(self.device))
             self._pad_spec_hidden(forward_batch, n, pad)
         return tuple(args), kwargs
 
