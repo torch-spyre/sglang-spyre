@@ -52,7 +52,6 @@ tests/run_xpress.sh sgl xpress-tp1 1                     # sglang-spyre, DFLASH 
 NOSPEC=1 LOGPROBS=1 tests/run_xpress.sh sgl nospec-tp1 1   # the spec-free reference with top-2 logprobs
 tests/run_xpress.sh si si-xpress-tp1 1                     # spyre-inference (vllm.LLM, the recipe verbatim)
 NOSPEC=1 tests/run_xpress.sh si si-nospec-tp1 1
-tests/run_xpress.sh sgl xpress-tp4 0,1,2,3                 # TP 4 (the drafter replicated on every rank)
 python tests/xpress_compare.py results/nospec-tp1.json results/xpress-tp1.json   # token-exact + near-tie report
 ```
 
@@ -87,3 +86,12 @@ decode (spec-free with top-2 logprobs; spec-free itself is deterministic, 13/13 
 limitation for its block verification.
 
 Per round (TP 1): 215 ms, of which the XPress draft (backbone + 6 refine passes + host top-128) is 49 ms.
+
+TP 4 (Qwen3-8B dense, DFLASH + XPress, pf2 2026-12-13): NOT supported yet. The first card run hung inside the
+target's TP 4 warmup, before any draft graph ran, and ended in DMA/compute hardware errors (RAS 0x9b01); per the
+card safety protocol that form is not re-run until the target's dense TP 4 path is debugged on its own.
+
+The DFlash2/STF and EAGLE-4 launchers (`tests/run_dflash_tp4.sh`, `tests/run_eagle4_tp4.sh`) take all four cards: run
+them as `tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh` (with the flags above), never unpinned on a shared pod.
+Their best known results (STF Q01 15.51 tok/s, EAGLE-4 it02-rcanon 10.65 tok/s, Qwen3.8-27B TP 4 bs 1) were measured
+on the pre-integration trees on pod pf; the re-measure on finish/spec is pending a pf2 card health check.
