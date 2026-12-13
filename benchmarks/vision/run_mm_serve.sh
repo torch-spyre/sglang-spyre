@@ -39,7 +39,7 @@ bad_open() {  # any card opened that is not ours?
     case " $want " in *" $b "*) ;; *) echo "$b";; esac
   done
 }
-for i in $(seq 1440); do
+for i in $(seq ${READY_POLLS:-5400}); do  # 2 s polls: up to 3 h of startup compile
   b=$(bad_open); [ -n "$b" ] && { echo "WRONG CARD OPENED: $b"; kill -9 -- -$SP; exit 6; }
   curl -sf -m 10 http://127.0.0.1:$PORT/v1/models >/dev/null && break
   kill -0 $SP 2>/dev/null || break
