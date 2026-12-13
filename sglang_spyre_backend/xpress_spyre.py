@@ -30,6 +30,7 @@ Everything runs on the host too (``device="cpu"``, fp32), which is how the CPU t
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import time
@@ -345,6 +346,37 @@ def merged_refine_reference(head: XPressHead, base, hidden, anchors, passes):
     return draft
 
 
+def xpress_hidden_cache(h, down_h, down_g, hidden_proj_t, block):
+    """``XPressHead.project_hidden_cache`` on ``[W * B, H]`` rows (the block view in-graph), weights as arguments."""
+    hidden_states = h.view(-1, block, h.shape[-1])
+    batch, _, _ = hidden_states.shape
+    rank = down_h.shape[0]
+    local = F.linear(hidden_states.flatten(0, 1), down_h).view(batch, block, rank)
+    summary = F.linear(hidden_states.mean(dim=1), down_g)[:, None, :].expand_as(local)
+    cache = torch.cat((local, summary), dim=-1)
+    return cache @ hidden_proj_t
+
+
+def xpress_prepare_feedback(candidates, previous_ids, w1, w2):
+    """``XPressHead.prepare_feedback``: ``w1(candidates), w1(previous_ids), F.embedding(candidates, w2.weight)``."""
+    return F.embedding(candidates, w1), F.embedding(previous_ids, w1), F.embedding(candidates, w2)
+
+
+def xpress_refine_feedback(base, previous_embeddings, projected_cache, readout, token_proj_t, mix_kjc, gate, up,
+                           down):
+    """``XPressHead.refine_feedback`` (with ``_mix_and_mlp``), weights as arguments."""
+    rank = token_proj_t.shape[-1]
+    x = projected_cache + previous_embeddings @ token_proj_t
+    x = (x[:, None, :, :] * mix_kjc[None, :, :, :]).sum(dim=2)
+    latent = (x + F.linear(F.silu(F.linear(x, gate)) * F.linear(x, up), down))[:, 1:]
+    batch, slots, candidates = base.shape
+    bias = torch.bmm(
+        readout.reshape(batch * slots, candidates, rank),
+        latent.reshape(batch * slots, rank, 1),
+    ).view_as(base)
+    return base + bias
+
+
 # --------------------------------------------------------------------------- the drafter
 
 
@@ -383,13 +415,16 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
                 # nondeterministic-plan guard every sglang-spyre card graph takes)
                 return spyre_selftest.compile_verified(f, "xpress:" + n, make)
 
-            def hidden_cache(h, _head=head, _b=self.block):  # [W * B, H] -> [W, B, r]; the view stays in-graph
-                return _head.project_hidden_cache(h.view(-1, _b, h.shape[-1]))
-
-            self._hidden_cache = wrap(hidden_cache, "xpress_hidden_cache")
-            self._prepare_feedback = wrap(head.prepare_feedback, "xpress_prepare_feedback")
-            self._refine_feedback = wrap(head.refine_feedback, "xpress_refine_feedback")
+            # The graph bodies take every weight as an argument (spyre_selftest re-runs them eagerly on host copies
+            # of the arguments); each is the XPressHead method of the same name, line for line.
+            self._hidden_cache = wrap(functools.partial(xpress_hidden_cache, block=self.block), "xpress_hidden_cache")
+            self._prepare_feedback = wrap(xpress_prepare_feedback, "xpress_prepare_feedback")
+            self._refine_feedback = wrap(xpress_refine_feedback, "xpress_refine_feedback")
             self._select_feedback = wrap(select_feedback, "xpress_select_feedback")
+            self._w_cache = (head.down_h.weight, head.down_g.weight, head._hidden_proj_t)
+            self._w_feedback = (head.w1.weight, head.w2.weight)
+            self._w_refine = (head._token_proj_t, head._mix_kjc, head.mlp_gate.weight, head.mlp_up.weight,
+                              head.mlp_down.weight)
             # DL16 represents shortlist positions and the sentinel exactly through 1024.
             order = torch.arange(self.xpress_topc, dtype=self.dtype)
             self._feedback_order = F.pad(order, (0, -self.xpress_topc % 64), value=-1).to(dev)
@@ -414,7 +449,7 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
         if self.xpress_head is None or not self.xpress_num_passes:
             tokens = draft
         else:
-            cache = self._hidden_cache(hidden)
+            cache = self._hidden_cache(hidden, *self._w_cache)
             base_c, candidates = host_base.topk(self.xpress_topc, dim=-1)
             # BMM padding cannot split flattened candidate embedding rows.
             padding = -self.xpress_topc % 64
@@ -426,10 +461,10 @@ class SpyreXPressDrafter(ds.SpyreDFlash2Drafter):
             anchor_ids = torch.tensor([int(a) for a in anchors], dtype=torch.int64)
             # The anchor is its own predecessor, as in upstream's XPressSpeculator.
             previous = torch.cat((anchor_ids[:, None], anchor_ids[:, None], draft[:, :-1]), dim=1)
-            embeddings, feedback, readout = self._prepare_feedback(candidate_ids, self._convert(previous))
+            embeddings, feedback, readout = self._prepare_feedback(candidate_ids, self._convert(previous), *self._w_feedback)
             indices = None
             for _ in range(self.xpress_num_passes):
-                logits = self._refine_feedback(base, feedback, cache, readout)
+                logits = self._refine_feedback(base, feedback, cache, readout, *self._w_refine)
                 indices, feedback = self._select_feedback(logits, embeddings, self._feedback_order, feedback)
             indices = indices.to("cpu").long() if self.device.type != "spyre" else _host(indices).long()
             tokens = candidates.gather(-1, indices.unsqueeze(-1)).squeeze(-1)
@@ -443,6 +478,8 @@ def _own_code(fn, name):
     """``dflash_spyre._own_code`` for functions and bound methods (dynamo caches per code object)."""
     import types
 
+    if isinstance(fn, functools.partial):
+        return functools.partial(_own_code(fn.func, name), *fn.args, **fn.keywords)
     if isinstance(fn, types.MethodType):
         return types.MethodType(ds._own_code(fn.__func__, name), fn.__self__)
     return ds._own_code(fn, name)

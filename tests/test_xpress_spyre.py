@@ -269,3 +269,26 @@ def test_compiled_graphs_match_eager(ckpt):
     names = {getattr(f, "_torchdynamo_orig_callable", f).__name__ for f in
              (c._hidden_cache, c._prepare_feedback, c._refine_feedback, c._select_feedback)}
     assert len(names) == 4
+
+
+def test_graph_bodies_equal_head_methods(ckpt):
+    """The weights-as-arguments graph bodies are the XPressHead methods (what spyre-inference compiles)."""
+    hf, cfg, backbone, head_sd = xs.load_checkpoint(ckpt)
+    head = xs.XPressHead.from_checkpoint(hf, head_sd, topc=64, dtype=torch.float32)
+    head.prepare_for_spyre("cpu")
+    g = torch.Generator().manual_seed(8)
+    h = torch.randn(2 * BLOCK, H, generator=g)
+    want = head.project_hidden_cache(h.view(2, BLOCK, H))
+    got = xs.xpress_hidden_cache(h, head.down_h.weight, head.down_g.weight, head._hidden_proj_t, BLOCK)
+    torch.testing.assert_close(got, want)
+    cand = torch.randint(0, V, (2 * (BLOCK - 1) * 64,), generator=g)
+    prev = torch.randint(0, V, (2, BLOCK), generator=g)
+    a = head.prepare_feedback(cand, prev)
+    b = xs.xpress_prepare_feedback(cand, prev, head.w1.weight, head.w2.weight)
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x, y)
+    base = torch.randn(2, BLOCK - 1, 64, generator=g)
+    want = head.refine_feedback(base, a[1], got, a[2])
+    got2 = xs.xpress_refine_feedback(base, a[1], got, a[2], head._token_proj_t, head._mix_kjc, head.mlp_gate.weight,
+                                     head.mlp_up.weight, head.mlp_down.weight)
+    torch.testing.assert_close(got2, want)
