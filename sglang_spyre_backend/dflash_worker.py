@@ -747,14 +747,14 @@ def spyre_dflash_worker_cls():
                 from sglang_spyre_backend.custom_ops.weight_placement import ungather_logits
 
                 lp = self.target_worker.model_runner.model.logits_processor
-                head = getattr(lp, "_spyre_device_head", None)
-                if head is None:
+                dev_head = getattr(lp, "_spyre_device_head", None)
+                if dev_head is None:
                     raise NotImplementedError("Spyre XPress on the card needs the device LM head (DeviceLMHead)")
 
                 def logits_fn(x):
-                    out = head._logits_fn(x, lm.padded_weight_t, head.coord, head.world, *head._fp8_scale())
-                    return ungather_logits(convert(out, device="cpu"), head.world, int(x.shape[0]),
-                                           head.shard)[:, :vocab].float()
+                    out = dev_head._logits_fn(x, lm.padded_weight_t, dev_head.coord, dev_head.world, *dev_head._fp8_scale())
+                    return ungather_logits(convert(out, device="cpu"), dev_head.world, int(x.shape[0]),
+                                           dev_head.shard)[:, :vocab].float()
             else:
                 if world > 1:
                     raise NotImplementedError("Spyre XPress host head: TP 1 only (the card path gathers the shards)")
