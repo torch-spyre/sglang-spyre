@@ -1117,6 +1117,11 @@ def spyre_draft_row_attention_cls():
             # The traced draft write implies the table cache: page and query-row tables once per round / ever.
             cached = self._traced or os.environ.get(ROW_CACHE_ENV) == "1"
             trim = _env_on(DRAFT_SPAN_TRIM_ENV)
+            builder = paged._groups[spec]
+            # spyre-inference 3e880fc: a builder with a declared page range runs every page count on one dynamic
+            # kernel, so a row forward whose page count is not static (no window, or the R9 span trim) walks the
+            # rows' own pages, rounded to the range's granularity, instead of a bucket.
+            dynamic = builder.attn_bucketer.page_range is not None and (fixed is None or trim)
             stacks, tables = [], []
             for b in range(bs):
                 seq_len, req = lens[b], reqs[b]
@@ -1128,12 +1133,12 @@ def spyre_draft_row_attention_cls():
                     hi = seq_len + step * rows_per_request
                 first = lo - lo % block
                 real = (hi - 1) // block - first // block + 1
-                if fixed is None:
-                    # spyre-inference 3e880fc: the builder's declared page range (one dynamic kernel
-                    # for every page count; a prefill-width walk in multiples of the page group).
-                    nb = paged._groups[spec]._pad_num_blocks(real, prefill=rows_per_request > 1)
+                if dynamic:
+                    nb = builder._pad_num_blocks(real, prefill=rows_per_request > 1)
+                elif fixed is None:
+                    nb = builder._pad_num_blocks(real)
                 elif trim:
-                    nb = self._trimmed_blocks(paged._groups[spec], real, fixed)
+                    nb = self._trimmed_blocks(builder, real, fixed)
                 else:
                     nb = fixed
                 if real > nb:
@@ -1155,7 +1160,7 @@ def spyre_draft_row_attention_cls():
                 # With the upload cache and a static page count, the table names every page of the forward's
                 # span (the pages past ``real`` are fully masked, so their ids do not change the result): it is
                 # then the same for every draft step of a round and is uploaded once per round.
-                span = nb if (cached and fixed is not None) else real
+                span = nb if (cached and not dynamic) else real
                 block_slots = self.req_to_token[req, first : first + span * block : block]
                 if fast:  # the assignment casts to the table's int32
                     pages[: block_slots.shape[0], 0] = torch.div(_host_i64(block_slots), block, rounding_mode="floor")
@@ -1171,20 +1176,20 @@ def spyre_draft_row_attention_cls():
                 block_size=block,
                 apply_causal_mask=False,
                 attention_mask_stacks=stacks,
-                active_block_indices=None,
                 aligned_query_lens=[rows_per_request] * bs,
-                padded_num_blocks=[s.shape[0] for s in stacks],
+                # The walk is the stack's pages, not seq_len's: the per-sequence loop (spyre-inference
+                # 3e880fc _online_softmax_attention) counts them off active_block_indices when given.
+                active_block_indices=[list(range(s.shape[0])) for s in stacks],
+                padded_num_blocks=None,
                 page_index_tables_cpu=tables,
             )
-            if fixed is None:
-                # The page counts came from the builder's page range: the impl uploads the tables with
-                # its reservation (build_index_tables) and walks them on its dynamic kernels.
-                bucketer = paged._groups[spec].attn_bucketer
-                md.page_range = bucketer.page_range
-                md.prefill_page_range = bucketer.prefill_page_range
+            if dynamic:
+                # The impl uploads the tables with the range's reservation (build_index_tables).
+                md.page_range = builder.attn_bucketer.page_range
+                md.prefill_page_range = builder.attn_bucketer.prefill_page_range
             if cached:
                 device = paged.device
-                if fixed is not None:
+                if not dynamic:
                     md.kernel_index_tables = [self._upload(("pages", b), t, device) for b, t in enumerate(tables)]
                 if fast:  # the query-row tables never change: their card copies are reused without a compare
                     md.query_row_tables = [self._query_rows(b, rows_per_request, device) for b in range(bs)]
