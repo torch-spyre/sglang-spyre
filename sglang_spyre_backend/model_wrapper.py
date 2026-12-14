@@ -97,6 +97,7 @@ class _BodyBuckets:
         self.real_tokens: int | None = None
         # (spec_info, its own hidden_states) while a forward runs on the padded copy.
         self._spec_hidden = None
+        self.lean_steps = 0  # forwards whose output crossed to the host lean (SPYRE_LEAN_BODY_OUTPUT)
 
     def bucket(self, n: int) -> int:
         """The token bucket a forward of ``n`` tokens runs at."""
@@ -173,12 +174,42 @@ class _BodyBuckets:
         self._spec_hidden = (spec, hidden)
         spec.hidden_states = padded
 
+    def _lean_host_output(self, head, out, forward_batch, n, allow_host: bool = False):
+        """``SPYRE_LEAN_BODY_OUTPUT`` (default on): with the device LM head, copy only the rows the logits
+        processor reads to the host instead of the whole ``[bucket, H]`` output (a 512-row mixed step moved 4 MB
+        D2H, ~7 ms). spyre-inference keeps the final hidden on Spyre (``_SpyreHiddenStates``) and never brings it
+        back. Rows below the first read row stay zero; decode reads none (the head uses the card copy)."""
+        if (
+            head is None
+            or n is None
+            or os.environ.get("SPYRE_LEAN_BODY_OUTPUT", "1") != "1"
+            or not isinstance(out, torch.Tensor)
+            or out.dim() != 2
+            or (out.device.type == CPU.type and not allow_host)
+            or out.shape[0] < n
+        ):
+            return None
+        r0 = _lean_rows_needed(forward_batch, n)
+        if r0 is None or not 0 <= r0 <= n:
+            return None
+        host = torch.zeros(n, out.shape[1], dtype=out.dtype)
+        if not head._eligible(host):
+            return None
+        if r0 < n:
+            host[r0:n] = out[r0:n].to(CPU)
+        self.lean_steps += 1
+        return host
+
     def post(self, module, args, kwargs, out):
         if self._spec_hidden is not None:
             spec, hidden = self._spec_hidden
             spec.hidden_states = hidden
             self._spec_hidden = None
         n = self.real_tokens
+        forward_batch = kwargs.get("forward_batch", args[2] if len(args) > 2 else None)
+        lean = self._lean_host_output(getattr(module, "_spyre_device_head", None), out, forward_batch, n)
+        if lean is not None:
+            return lean
         out = _move(out, CPU)
         if n is not None and isinstance(out, torch.Tensor) and out.shape[0] != n:
             out = out[:n]
@@ -186,6 +217,30 @@ class _BodyBuckets:
             # (hidden, aux hidden states) under EAGLE aux capture: trim every row tensor.
             out = _trim_rows(out, n)
         return out
+
+
+def _lean_rows_needed(forward_batch, n: int) -> int | None:
+    """First host row the logits processor reads, for a forward whose logits come from the device LM head; None
+    when the full host output may be read (logprobs, hidden capture, speculative / pooling batches)."""
+    if forward_batch is None or getattr(forward_batch, "spec_info", None) is not None:
+        return None
+    if getattr(forward_batch, "return_logprob", False):
+        return None
+    capture = getattr(forward_batch, "capture_hidden_mode", None)
+    if capture is not None and getattr(capture, "need_capture", lambda: True)():
+        return None
+    mode = getattr(forward_batch, "forward_mode", None)
+    if mode is None:
+        return None
+    name = getattr(mode, "name", None)
+    if name == "DECODE":
+        return n  # decode logits read the whole output tensor; the device head serves it from the card copy
+    if name not in ("EXTEND", "MIXED"):
+        return None
+    lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    if not lens or sum(int(x) for x in lens) != n:
+        return None
+    return int(lens[0]) - 1  # prefill / mixed logits read each sequence's last row; the first one is lowest
 
 
 def _trim_rows(obj, n: int):

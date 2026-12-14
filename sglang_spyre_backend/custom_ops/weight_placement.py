@@ -289,6 +289,8 @@ class DeviceLMHead:
         self.device = device
         self.state = _HeadState(device)
         self.body = _text_body(model)
+        if self.body is not None:  # model_wrapper._BodyBuckets.post copies only the rows this head reads
+            self.body._spyre_device_head = self
         self.world = int(getattr(lm_head, "tp_size", 1) or 1)
         self.coord = _tp_coordinator(self.world)
         self.shard = int(lm_head.num_embeddings_per_partition)
