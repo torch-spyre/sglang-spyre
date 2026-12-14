@@ -119,6 +119,13 @@ def post_load(model, *, max_model_len: int = 32768) -> None:
         return
     enc = model.vision_tower
     enc.process_weights_after_loading()
+    if os.environ.get("SPYRE_VISION_TP", "1") == "1":  # upstream mm_encoder_tp_mode="weight"
+        from sglang.srt.runtime_context import get_parallel
+
+        size, rank = get_parallel().tp_size, get_parallel().tp_rank
+        if size > 1:
+            enc.shard_for_tp(rank, size)
+            logger.info("Spyre vision: Pixtral tower sharded over TP %d (rank %d)", size, rank)
     edge = os.environ.get("SPYRE_VISION_LONGEST_EDGE")
     enc.set_max_soft_tokens(int(edge) if edge else None)
     budgets = os.environ.get("SPYRE_VISION_TOKEN_BUDGETS")

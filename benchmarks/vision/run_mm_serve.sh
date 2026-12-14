@@ -10,7 +10,10 @@ set +u; source /etc/bashrc >/dev/null 2>&1
 LEG=$1; TP=$2; CARDS=$3; NP=${4:-200}; TAG=${5:-run}
 HERE=$(cd $(dirname $0); pwd)
 W=${W:-/home/galbloch/sgl-tp/fin-vision}; SRC=${SRC:-$W/src}; SI=${SI:-/home/galbloch/sgl-tp/fin-perf/si-base}
-SGLPY=${SGLPY:-/home/galbloch/sgl-tp/sgl-venv/bin/python}; VLLM=${VLLM:-$SI/.venv/bin/vllm}
+# pf runs the new-RPM stack (pf3 venvs); pf2 the legacy sgl-venv
+if [ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ]; then DEF_SGLPY=/home/galbloch/sgl-tp/pf3/sgl-venv/bin/python; DEF_VLLM=/home/galbloch/sgl-tp/pf3/si-venv/bin/vllm
+else DEF_SGLPY=/home/galbloch/sgl-tp/sgl-venv/bin/python; DEF_VLLM=$SI/.venv/bin/vllm; fi
+SGLPY=${SGLPY:-$DEF_SGLPY}; VLLM=${VLLM:-$DEF_VLLM}
 M=${MODEL:-google/gemma-4-26B-A4B-it}; PORT=$((31000 + RANDOM % 1000)); OUT=$W/results/serve-$LEG-tp$TP-$TAG
 mkdir -p $OUT
 [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] && [ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ] && { for i in $(seq 240); do [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || break; sleep 30; done; }

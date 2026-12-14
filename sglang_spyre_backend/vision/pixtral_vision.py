@@ -33,8 +33,14 @@ What differs is the checkpoint format. Upstream serves the Mistral-native checkp
 checkpoint (``Mistral3ForConditionalGeneration``), whose conversion permuted q/k for
 ``rotate_half``: the same rotation is then the "half" permutation with HF's axial cos/sin
 tables. The tower here is transformers' ``PixtralVisionModel`` + ``Mistral3MultiModalProjector``,
-replicated per TP rank as upstream's is, q/k/v fused into one projection as upstream's
-``qkv_proj``.
+q/k/v fused into one projection as upstream's ``qkv_proj``.
+
+Tensor parallel as upstream's blocks (vLLM's ``pixtral.Attention`` / ``FeedForward`` with
+``disable_tp=is_vit_use_data_parallel()``, False at the default ``mm_encoder_tp_mode="weight"``):
+:meth:`SpyrePixtralVisionEncoder.shard_for_tp` keeps this rank's heads of ``qkv_proj``
+(``QKVParallelLinear``), the matching input columns of ``o_proj`` and ``down_proj`` (``RowParallelLinear``,
+reduced) and its rows of ``gate_proj``/``up_proj`` (``MergedColumnParallelLinear``). Patch embedding, norms and
+the projector stay replicated, as upstream's.
 """
 
 from __future__ import annotations
@@ -80,6 +86,7 @@ class SpyrePixtralAttention(nn.Module):
         d = stock.embed_dim
         self.qkv_proj = nn.Linear(d, 3 * d, bias=False, dtype=dtype)
         self.o_proj = stock.o_proj
+        self.tp_size = 1
         # Kept until load_weights fills qkv_proj; then dropped.
         self._stock = [stock]
         self.register_buffer("rope_perm", rope_perm_matrix("half", self.head_dim, torch.device("cpu"), dtype),
@@ -114,10 +121,54 @@ class SpyrePixtralBlock(nn.Module):
         self.ffn_norm = stock.ffn_norm
         self.feed_forward = stock.feed_forward
         self.attention = SpyrePixtralAttention(stock.attention, dtype)
+        self.tp_size = 1
+
+    def _reduce(self, x: torch.Tensor) -> torch.Tensor:
+        if self.tp_size == 1:
+            return x
+        reduce = getattr(self, "_tp_reduce", None)
+        if reduce is None:
+            from sglang_spyre_backend.qwen3_5 import _reduce as reduce
+        return reduce(x)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor, freqs_cis: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        h = x + self.attention(self.attention_norm(x), mask, freqs_cis)
-        return h + self.feed_forward(self.ffn_norm(h))
+        h = x + self._reduce(self.attention(self.attention_norm(x), mask, freqs_cis))
+        return h + self._reduce(self.feed_forward(self.ffn_norm(h)))
+
+    def shard_for_tp(self, rank: int, size: int) -> None:
+        """Keep rank ``rank`` of ``size``'s shard (upstream's parallel linears); the block then
+        all-reduces the attention and MLP outputs."""
+        if size == 1:
+            return
+        attn = self.attention
+        if attn.n_heads % size:
+            raise ValueError(f"{attn.n_heads} vision heads do not split over TP {size}")
+        local = attn.n_heads // size
+        rows = slice(rank * local * attn.head_dim, (rank + 1) * local * attn.head_dim)
+        d = attn.n_heads * attn.head_dim
+        with torch.no_grad():
+            w = attn.qkv_proj.weight
+            qkv = torch.cat([w[i * d : (i + 1) * d][rows] for i in range(3)])
+            attn.qkv_proj = _linear(qkv)
+            attn.o_proj = _linear(attn.o_proj.weight[:, rows])
+            ff = self.feed_forward
+            inter = ff.gate_proj.weight.shape[0]
+            if inter % size:
+                raise ValueError(f"vision intermediate size {inter} does not split over TP {size}")
+            cols = slice(rank * inter // size, (rank + 1) * inter // size)
+            ff.gate_proj = _linear(ff.gate_proj.weight[cols])
+            ff.up_proj = _linear(ff.up_proj.weight[cols])
+            ff.down_proj = _linear(ff.down_proj.weight[:, cols])
+        attn.n_heads = local
+        attn.tp_size = self.tp_size = size
+
+
+def _linear(weight: torch.Tensor) -> nn.Linear:
+    out = nn.Linear(weight.shape[1], weight.shape[0], bias=False, dtype=weight.dtype)
+    with torch.no_grad():
+        out.weight.copy_(weight)
+    out.weight.requires_grad_(False)
+    return out
 
 
 def pixtral_hf_rope_tables(rotary: modeling_pixtral.PixtralVisionRotaryEmbedding, max_side: int,
@@ -232,6 +283,11 @@ class SpyrePixtralVisionEncoder(VisionEncoder):
         cos, sin = pixtral_hf_rope_tables(tower.patch_positional_embedding, self._max_side, self._head_dim)
         self.spyre_rope_table = GatherTable(torch.cat([cos, sin], dim=-1).to(self.dtype))
         tower.patch_positional_embedding = None
+
+    def shard_for_tp(self, rank: int, size: int) -> None:
+        """Shard every block over TP (see the module docstring); call after ``load_weights``."""
+        for block in self.vision_tower.transformer.layers:
+            block.shard_for_tp(rank, size)
 
     def set_max_soft_tokens(self, longest_edge: int | None = None) -> None:
         if longest_edge:
