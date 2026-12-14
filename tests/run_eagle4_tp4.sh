@@ -45,6 +45,9 @@ echo "run_eagle4_tp4: TAG=$TAG DT=$DT STEPS=${STEPS:-12} TOPK=${TOPK:-4} HCFG=$H
 EXTRA=""; [ "${NOSPEC:-0}" = 1 ] && EXTRA="--no-spec"
 [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
 [ -n "${BENCH:-}" ] && EXTRA="$EXTRA --bench $BENCH"  # BENCH=realistic: HumanEval + SPEED-Bench, chat template, stop at EOS (default: legacy raw MMLU)
+# Pre-warm (2026-12-14): WARM_PASSES full passes over every item before timing, and fail the run if a timed round
+# exceeds MAX_TIMED_ROUND_MS (a compile in the timed pass). Defaults: 2 passes, 2000 ms.
+EXTRA="$EXTRA --warm-passes ${WARM_PASSES:-2} --max-timed-round-ms ${MAX_TIMED_ROUND_MS:-2000}"
 # CASES_FILE=<json [[subject, index], ...]> (eat/quality.py): that MMLU item list instead of the 5 pinned ones.
 [ -n "${CASES_FILE:-}" ] && EXTRA="$EXTRA --cases-file $CASES_FILE" && CASES=${CASES:-1000}
 timeout ${TMO:-14400} $PY tests/mmlu_sglang_vs_vllm_bench_eagle4.py --tp-size 4 \
