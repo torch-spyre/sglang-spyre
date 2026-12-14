@@ -41,7 +41,15 @@ P=$!
 ok=0
 tree() { local q=$1; echo $q; for c in $(pgrep -P $q); do tree $c; done; }
 die() { echo "PINGUARD VIOLATION: $1 -> killing"; for q in $(tree $P); do kill -9 $q 2>/dev/null; done; exit 9; }
-while kill -0 $P 2>/dev/null; do
+# alive: running and not a zombie (RULES.md: never wait with kill -0, a zombie answers it forever)
+alive() { local s; s=$(ps -o stat= -p $1 2>/dev/null); [ -n "$s" ] && [ "${s#Z}" = "$s" ]; }
+# A TERM/INT/HUP to pinguard takes cmd's whole tree with it (2026-12-14 pf3 w3: the runners' timeout(1) is its own
+# process group, so a watcher's pgid kill stopped pinguard but left the job, and the card flocks it inherited, running)
+stop() { echo "PINGUARD stop ($1): killing cmd tree $(date +%T)"; local t; t=$(tree $P)
+  for q in $t; do kill -TERM $q 2>/dev/null; done; for i in $(seq 20); do alive $P || break; sleep 1; done
+  for q in $t $(tree $P); do kill -9 $q 2>/dev/null; done; exit 143; }
+trap 'stop TERM' TERM; trap 'stop INT' INT; trap 'stop HUP' HUP
+while alive $P; do
   total=0
   for q in $(tree $P); do
     links=$(for f in /proc/$q/fd/*; do readlink $f; done 2>/dev/null)
@@ -62,6 +70,6 @@ while kill -0 $P 2>/dev/null; do
       [ "$b" = 0 ] && [ "$a" = 1 ] && echo "PINGUARD WARN: unlocked card $c flipped 0->1 during launch (check its owner)"; done
   fi
   if [ $ok = 0 ] && [ $total -gt 0 ]; then echo "PINGUARD ok: $total vfio device fd(s), SPYRE_DEVICES=$CARDS (groups$ALLOW)"; ok=1; fi
-  sleep 10
+  sleep 10 & wait $!
 done
 wait $P

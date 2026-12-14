@@ -36,6 +36,11 @@ FLAGS = {
     # delta form with SPLIT3 + DROP_STALE and the fp8 drafter, no deferred commit (SPYRE_GDN_TREE_DELTA_DEFER unset).
     "q01_nofold": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
                    "SPYRE_GDN_DROP_STALE_DEFERRED": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0"},
+    # q01_nofold + canonical-layout commit inputs (the pf3 delta:c1x16d8sV3 candidate fix; host tensors pass through,
+    # so this checks the commit call path with the flag on)
+    "q01_nofold_canon": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
+                         "SPYRE_GDN_DROP_STALE_DEFERRED": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0",
+                         "SPYRE_GDN_DELTA_CANON_COMMIT": "1"},
 }
 
 

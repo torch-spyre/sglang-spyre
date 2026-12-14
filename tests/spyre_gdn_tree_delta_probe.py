@@ -549,6 +549,83 @@ def card_dcommit(args, device):
     return res
 
 
+def card_dcommit_serving(args, device):
+    """Serving's commit DATAFLOW in isolation (2026-12-14, the pf3 ``delta:c1x16d8sV3`` failure): the card verify graph
+    (V3 with ``SPYRE_GDN_TREE_DELTA_SPLIT3=1``, as serving) produces the scratch and the kept qkvz, and the commit graph
+    reads THOSE device tensors (serving's layouts), not host uploads as in ``--part dcommit`` (which passes).
+
+    Prints the layouts of every commit input vs a fresh upload's (``GDN_DELTA_COMMIT_LAYOUTS``) and checks several
+    accepted-step draws (all-zero = serving's prewarm_commits first, then random paths) through ONE compiled commit
+    against (a) the eager host commit on the CPU copies of the same device inputs, (b) the host node path, (c) fp32.
+
+    Arms: ``SPYRE_GDN_DELTA_CANON_COMMIT=1`` (or ``all``) = the candidate fix (inputs copied into upload layouts: the
+    passing ``dcommit`` form). Without it the commit runs on raw verify-output layouts = the serving form that FAILED on
+    pf3; RULES.md forbids re-running a wrong-numerics form, so that arm needs ``--allow-known-wrong`` (user decision)."""
+    if dl.canon_commit_mode() == "0" and not args.allow_known_wrong:
+        return {"part": "dcommit_serving", "stopped": "raw-layout commit = the pf3 known-wrong form; set "
+                "SPYRE_GDN_DELTA_CANON_COMMIT=1 (candidate fix) or pass --allow-known-wrong (needs the user's OK)"}
+    study, cfg, w, plist, slots, host_in, dev_in, rt_in = _card_case(args, device)
+    qkvz, ba, conv_pool, ssm_pool = host_in
+    q_d, ba_d = dev_in
+    q_rt, ba_rt, cp_rt, sp_rt = rt_in
+    n, nreq = args.n, args.B
+    os.environ["SPYRE_GDN_DELTA_LAYOUT_LOG"] = "1"
+    store = dev.DeviceGDNStates(device)
+    run = dl.DeltaTreeRunner()
+    run.fold_depth = args.fold_depth or None
+    t0 = time.perf_counter()
+    delta_verify(run, store, w, slots, q_d, ba_d, plist, conv_pool, ssm_pool)
+    _sync()
+    mark(f"dcommit_serving: card verify done ({time.perf_counter() - t0:.1f} s) split3={dl.split3_enabled()}")
+    pend = delta_pending(store)
+    # host twins of serving's commit inputs: CPU copies of the device tensors (direct .cpu(), and through a
+    # canonical device copy, which must agree: the copy is exact)
+    from sglang_spyre_backend.spyre_selftest import _canon_cpu
+
+    hq, hscr = _rt(pend.qkvz), [_rt(t) for t in pend.scratch]
+    hroots = [tuple(_rt(t) for t in r) for r in pend.roots]
+    cq = _canon_cpu(pend.qkvz)
+    copy_diff = float((hq.float() - cq.float()).abs().max())
+    host_store = dev.DeviceGDNStates("cpu")
+    hparams = (pend.params[0], tuple(_rt(t) for t in pend.params[1]))  # the card's own params (eye_v etc.)
+    hpend = dl.DeltaPending(dl.DeltaTreeRunner(eager=True), host_store, 0, pend.plan, hq, hroots, hscr, hparams,
+                            pend.slots)
+    hpend.runner.fold_depth = run.fold_depth
+    node_ref = dev.DeviceGDNStates("cpu")
+    node_verify(node_ref, w, slots, q_rt, ba_rt, plist, cp_rt, sp_rt)
+    st_node = node_states(node_ref)
+    draws = [[0] * nreq] + commit_draws(plist, args.draws, args.seed)
+    res = {"part": "dcommit_serving", "n": n, "B": nreq, "fold_depth": args.fold_depth,
+           "canon_mode": dl.canon_commit_mode(), "split3": dl.split3_enabled(), "src": pend.src,
+           "qkvz_direct_vs_canon_copy_maxdiff": copy_diff, "draws": []}
+    for k, steps in enumerate(draws):
+        t1 = time.perf_counter()
+        out = pend.commit_rows(list(range(nreq)), steps)
+        _sync()
+        dt = time.perf_counter() - t1
+        out = [tuple(_rt(t) for t in o) for o in out]
+        ref = hpend.commit_rows(list(range(nreq)), steps)
+        host = {}
+        for b in range(min(nreq, args.hreq)):
+            conv0 = dev.conv_state_from_device(dev.conv_state_to_device(cp_rt[b + 1:b + 2])).float()
+            host[b] = host_tree(study, cfg, w, plist[b], q_rt, ba_rt, conv0, sp_rt[b + 1:b + 2], off=b * n,
+                                nodes=[steps[b]])[steps[b]]
+        d = {"steps": steps, "s": round(dt, 2),
+             "ssm_rel_vs_host_graph": max(_state_err(a, b)["rel_l2"] for a, b in zip(out, ref)),
+             "ssm_rel_vs_host_node": max(_state_err(a, st_node[b * n + s])["rel_l2"]
+                                         for b, (a, s) in enumerate(zip(out, steps))),
+             "ssm_rel_vs_fp32": max(_err(dev.join_hilo(out[b][1], out[b][2]), host[b][2])["rel_l2"] for b in host),
+             "conv_exact_vs_host_graph": all(torch.equal(a[0], b[0]) for a, b in zip(out, ref)),
+             "finite": all(bool(torch.isfinite(t.float()).all()) for o in out for t in o)}
+        res["draws"].append(d)
+        mark(f"dcommit_serving: draw {k} {json.dumps(d)}")
+        if not d["finite"] or d["ssm_rel_vs_host_graph"] > 1e-3 or not d["conv_exact_vs_host_graph"]:
+            res["stopped"] = f"wrong numerics on draw {k}"
+            return res
+    res["commits"] = run.commits
+    return res
+
+
 # ---------------------------------------------------------------------------
 # zero-launch deferred commit: many rounds
 # ---------------------------------------------------------------------------
@@ -756,7 +833,7 @@ def run_deferred(args, device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--part", default="cpureal", choices=["cpureal", "dverify", "dcommit", "node", "deferred", "dfold"])
+    ap.add_argument("--part", default="cpureal", choices=["cpureal", "dverify", "dcommit", "dcommit_serving", "node", "deferred", "dfold"])
     ap.add_argument("--n", type=int, default=16)
     ap.add_argument("--B", type=int, default=1)
     ap.add_argument("--rows", type=int, default=0, help="row bucket R (default B*n)")
@@ -781,6 +858,8 @@ def main():
     ap.add_argument("--device-index", type=int, default=0)
     ap.add_argument("--no-card-materialize", action="store_true", help="deferred (card): skip the final card commit")
     ap.add_argument("--cpu-dry-run", action="store_true")
+    ap.add_argument("--allow-known-wrong", action="store_true",
+                    help="dcommit_serving: run the raw-layout commit (the pf3 known-wrong form; needs the user's OK)")
     args = ap.parse_args()
     if args.part == "cpureal":
         cpu_real(args)
@@ -799,7 +878,8 @@ def main():
         torch.spyre.set_device(args.device_index)
         device = torch.device("spyre")
     mark(f"start part={args.part} n={args.n} B={args.B} device={device}")
-    fn = {"node": card_node, "dverify": card_dverify, "dcommit": card_dcommit, "deferred": run_deferred,
+    fn = {"node": card_node, "dverify": card_dverify, "dcommit": card_dcommit,
+          "dcommit_serving": card_dcommit_serving, "deferred": run_deferred,
           "dfold": run_deferred}[args.part]  # dfold = the deferred rounds (fold2 by default; launch_cutter)
     result = fn(args, device)
     print("PROBE_RESULT=" + json.dumps(result), flush=True)

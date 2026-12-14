@@ -822,6 +822,66 @@ def canon_inputs(qkvz, ba):
     return tuple(out)
 
 
+_DEFAULT_LAYOUT: dict = {}
+_LAYOUT_LOGGED: set = set()
+
+
+def _default_layout(t):
+    """The device layout a fresh ``torch.empty`` (= a host upload) of ``t``'s shape / dtype gets (cached)."""
+    key = (tuple(t.shape), t.dtype, str(t.device))
+    if key not in _DEFAULT_LAYOUT:
+        _DEFAULT_LAYOUT[key] = dev._layout_key(torch.empty(tuple(t.shape), dtype=t.dtype, device=t.device))
+    return _DEFAULT_LAYOUT[key]
+
+
+def canon_commit_mode() -> str:
+    """``SPYRE_GDN_DELTA_CANON_COMMIT``: ``0`` (default) off, ``1`` copy every commit-graph input whose device layout
+    differs from a fresh upload's into a fresh default-layout tensor, ``all`` copy every input.
+
+    Why (2026-12-14, pf3 torch-spyre 57f6bd95): the depth-8 delta commit ``delta:c1x16d8sV3`` lowers wrong in serving
+    (rel 0.48-0.74 vs the card node path, every CP-SAT seed, stock and +ab132e85 alike), while the same graph at the
+    same shapes on freshly UPLOADED inputs passes (probe ``--part dcommit --fold-depth 8``: rel 3e-7), and the CPU
+    eager commit on the canonical copies of the serving inputs matches the node path (the V3 verify's scratch
+    self-test). Serving's commit inputs are V3 verify-graph outputs (scratch, kept qkvz) and store roots, i.e.
+    non-upload device layouts. The copy is exact (same dtype); the commit then compiles for upload layouts."""
+    v = os.environ.get("SPYRE_GDN_DELTA_CANON_COMMIT", "0")
+    return v if v in ("1", "all") else "0"
+
+
+def canon_commit_inputs(tensors, tag=None):
+    """``tensors`` with the non-upload-layout entries (mode ``1``) or all (``all``) replaced by fresh default-layout
+    device copies (:func:`canon_commit_mode`). Host tensors pass through. With ``SPYRE_GDN_DELTA_LAYOUT_LOG=1`` (or
+    canon on) the first call per ``tag`` prints every input's shape / stride / layout and whether it was copied
+    (``GDN_DELTA_COMMIT_LAYOUTS``): the capture of serving's real commit inputs."""
+    mode = canon_commit_mode()
+    log = tag is not None and tag not in _LAYOUT_LOGGED and (
+        mode != "0" or os.environ.get("SPYRE_GDN_DELTA_LAYOUT_LOG", "0") == "1")
+    out, rows = [], []
+    for i, t in enumerate(tensors):
+        if not isinstance(t, torch.Tensor) or t.device.type == "cpu":
+            out.append(t)
+            continue
+        lay = dev._layout_key(t) if (log or mode == "1") else None
+        dflt = _default_layout(t) if (log or mode == "1") else None
+        copy = mode == "all" or (mode == "1" and lay != dflt)
+        if copy:
+            n = torch.empty(tuple(t.shape), dtype=t.dtype, device=t.device)
+            n.copy_(t)  # eager device copy into the upload layout (a compiled copy keeps the input layout, chain8)
+            t = n
+        out.append(t)
+        if log:
+            rows.append({"i": i, "shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", ""),
+                         "stride": list(tensors[i].stride()), "offset": int(tensors[i].storage_offset()),
+                         "contig": bool(tensors[i].is_contiguous()), "layout": repr(lay)[:200],
+                         "upload_layout": lay == dflt, "copied": bool(copy)})
+    if log:
+        import json
+
+        _LAYOUT_LOGGED.add(tag)
+        print("GDN_DELTA_COMMIT_LAYOUTS " + json.dumps({"tag": tag, "mode": mode, "inputs": rows}), flush=True)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # runtime
 # ---------------------------------------------------------------------------
@@ -1074,6 +1134,13 @@ class DeltaTreeRunner:
         eye_v = tensors[7]
         flat = [t for rt in pend.roots for t in rt]
         tag = f"c{plan.nreq}x{plan.width}d{cp.depth}s{getattr(pend, 'src', 'V1')}"
+        # canonical-layout commit inputs (canon_commit_mode): its own tag, so it never shares a compiled object or a
+        # seed-map entry with the raw-layout form (the tag depends on the env only: identical on every rank)
+        mode = canon_commit_mode()
+        if mode != "0":
+            tag += "C" if mode == "1" else "Ca"
+        qkvz_in, *rest = canon_commit_inputs([pend.qkvz, *pend.scratch, *flat], tag)
+        scratch_in, flat_in = rest[:len(pend.scratch)], rest[len(pend.scratch):]
         static = (p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim, p.norm_eps)
         ref = None
         if pend.ba is not None:
@@ -1083,7 +1150,7 @@ class DeltaTreeRunner:
 
             ref = spyre_selftest.reference(build, lambda out, refs: _state_pairs(out, refs))
         with ref if ref is not None else contextlib.nullcontext():
-            outs = self._fn(store, "commit", tag)(pend.qkvz, *consts, *pend.scratch, eye_v, flat, plan.nreq,
+            outs = self._fn(store, "commit", tag)(qkvz_in, *consts, *scratch_in, eye_v, flat_in, plan.nreq,
                                                   cp.depth, p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim)
         self.commits += 1
         res = []
