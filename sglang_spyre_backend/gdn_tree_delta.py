@@ -895,8 +895,12 @@ def _default_layout(t):
 
 
 def canon_commit_mode() -> str:
-    """``SPYRE_GDN_DELTA_CANON_COMMIT``: ``0`` (default) off, ``1`` copy every commit-graph input whose device layout
-    differs from a fresh upload's into a fresh default-layout tensor, ``all`` copy every input.
+    """``SPYRE_GDN_DELTA_CANON_COMMIT``: ``1`` (default, auto) copy every commit-graph input whose device layout
+    differs from a fresh upload's (e.g. a verify output with a non-STANDARD ElementArrangement) into a fresh
+    default-layout tensor, ``all`` copy every input, ``0`` opt out (raw serving layouts: wrong on 57f6bd95, see below).
+    Inputs already in the upload layout are not copied, so auto costs nothing where the layouts already agree.
+    Default-on since 2026-12-14: STF Q01 FOLD=0 with it is 14.28 tok/s lossless on 4 cards (pf2, stock 57f6bd95);
+    without it the serving self-test FAILs on that stack.
 
     Why (2026-12-14, pf3 torch-spyre 57f6bd95): the depth-8 delta commit ``delta:c1x16d8sV3`` lowers wrong in serving
     (rel 0.48-0.74 vs the card node path, every CP-SAT seed, stock and +ab132e85 alike), while the same graph at the
@@ -904,8 +908,10 @@ def canon_commit_mode() -> str:
     eager commit on the canonical copies of the serving inputs matches the node path (the V3 verify's scratch
     self-test). Serving's commit inputs are V3 verify-graph outputs (scratch, kept qkvz) and store roots, i.e.
     non-upload device layouts. The copy is exact (same dtype); the commit then compiles for upload layouts."""
-    v = os.environ.get("SPYRE_GDN_DELTA_CANON_COMMIT", "0")
-    return v if v in ("1", "all") else "0"
+    v = os.environ.get("SPYRE_GDN_DELTA_CANON_COMMIT", "").strip() or "1"
+    if v not in ("0", "1", "all"):
+        raise ValueError(f"SPYRE_GDN_DELTA_CANON_COMMIT={v!r}: expected 0 (off), 1 (auto, default) or all")
+    return v
 
 
 def canon_commit_inputs(tensors, tag=None):
@@ -1233,7 +1239,7 @@ class DeltaTreeRunner:
         card node path's state at the chunk's last row. Needs canonical-layout inputs (canon_commit_mode): chunk k>0
         reads chunk k-1's outputs, whose layouts would otherwise differ from the warm-up's (a guard recompile)."""
         if canon_commit_mode() == "0":
-            raise RuntimeError("SPYRE_GDN_DELTA_COMMIT_CHUNK needs SPYRE_GDN_DELTA_CANON_COMMIT=1 or all")
+            raise RuntimeError("SPYRE_GDN_DELTA_COMMIT_CHUNK needs SPYRE_GDN_DELTA_CANON_COMMIT=1 (default) or all, not 0")
         store, plan = pend.store, pend.plan
         p, tensors = pend.params
         eye_v = tensors[7]
