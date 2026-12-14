@@ -140,7 +140,40 @@ def _install_post_load_hook() -> None:
     _orig_load_model = ModelRunner.load_model
 
     def _spyre_load_model(self, *args, **kwargs):
+        from sglang_spyre_backend.hf_adapters import uses_hf_adapters, validate_config
+
+        adapter_mode = uses_hf_adapters(self.server_args)
+        if adapter_mode:
+            validate_config(self.server_args, self.model_config)
+            # Platform discovery can run while the registry is already importing,
+            # before a deferred import hook can observe it. The worker load boundary
+            # is always after registry initialization and before model construction.
+            from sglang_spyre_backend.hf_adapters_transformers import install
+
+            install()
+        from sglang_spyre_backend import encoder as _encoder
+
+        if not adapter_mode:
+            # SGLang serves XLM-R; RoBERTa checkpoints share its module tree (spyre-inference roberta.py).
+            _encoder.register_roberta_aliases()
         result = _orig_load_model(self, *args, **kwargs)
+        if adapter_mode:
+            if not getattr(self.model, "_hf_adapters", False):
+                raise RuntimeError("HF-adapters Transformers wrapper was not selected")
+            self.model.prepare_hf_adapters(self)
+            return result
+        if _encoder.is_spyre_encoder(self.model):
+            import os as _os
+
+            import torch
+
+            # BERT-family pooling models: the encoder body runs on Spyre (encoder.py);
+            # SGLANG_SPYRE_HOST_BODY=1 runs the same plan on the host (card-free proof).
+            on_host = _os.environ.get("SGLANG_SPYRE_HOST_BODY") == "1"
+            _encoder.prepare_encoder(
+                self.model, self, torch.device("cpu") if on_host else torch.device("spyre")
+            )
+            return result
         # Trigger max-on-Spyre when EITHER:
         #   (a) the user passed device="spyre" to the engine, OR
         #   (b) SGLANG_FORCE_DEVICE_SPYRE=1 is set (the "max-on-Spyre while
@@ -155,7 +188,18 @@ def _install_post_load_hook() -> None:
         except Exception:
             dev = "cpu"
         force_spyre = _os.environ.get("SGLANG_FORCE_DEVICE_SPYRE") == "1"
-        if "spyre" in dev or force_spyre:
+        # Card-free tests: the host half of the body (token buckets, opaque attention) on CPU.
+        host_body = _os.environ.get("SGLANG_SPYRE_HOST_BODY") == "1"
+        if host_body and not ("spyre" in dev or force_spyre):
+            import torch
+
+            from sglang_spyre_backend import qwen3_5
+            from sglang_spyre_backend.model_wrapper import bodify_model_for_spyre
+
+            if qwen3_5.is_qwen3_5(self.model):
+                qwen3_5.post_load(self.model)  # host GDN params, regrouped attention, host RoPE cache
+            bodify_model_for_spyre(self.model, _body_buckets(self), device=torch.device("cpu"))
+        elif "spyre" in dev or force_spyre:
             from sglang_spyre_backend import models
             from sglang_spyre_backend.custom_ops.weight_placement import (
                 move_model_to_spyre,
@@ -165,22 +209,48 @@ def _install_post_load_hook() -> None:
             # Model adaptations that read loaded weights (MoE expert stacks)
             # run before the device move, as spyre-inference's load fix-ups do.
             models.post_load(self.model)
+            # An EAGLE-4 draft's candidate head gathers LM-head rows on the card.
+            from sglang_spyre_backend.eagle_harness_port import place_eagle4_draft_head
+
+            place_eagle4_draft_head(self.model)
             # Weights are transposed on the host and moved by their methods; the
             # rest of the body follows, with RoPE and the embedding kept on CPU.
             move_model_to_spyre(self.model)
-            from sglang_spyre_backend.model_wrapper import default_token_buckets
+            bodify_model_for_spyre(self.model, _body_buckets(self))
+            # Compile the vision tower's budgets now that it is on the card (upstream warmup).
+            from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+            from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
 
-            args = self.server_args
-            chunk = getattr(args, "chunked_prefill_size", None) or 0
-            budget = chunk if chunk > 0 else int(self.model_config.context_len)
-            bodify_model_for_spyre(
-                self.model,
-                default_token_buckets(budget, int(getattr(args, "max_running_requests", 1) or 1)),
-            )
+            vision_gemma4.warmup(self.model)
+            vision_mistral3.warmup(self.model)
+            from sglang_spyre_backend.eagle_harness_port import place_eagle4_draft_embed
+
+            place_eagle4_draft_embed(self.model)
+            from sglang_spyre_backend import profiling
+
+            profiling.install()
         return result
 
     ModelRunner.load_model = _spyre_load_model
     _PATCHED_LOAD_MODEL = True
+
+
+def _body_buckets(runner) -> list:
+    """Token buckets of a runner's body: spyre-inference's defaults plus, under speculative decoding, every
+    per-request row count of the verify and draft forwards (``eagle_harness_port.spec_row_counts``)."""
+    from sglang_spyre_backend.eagle_harness_port import spec_body_rows, spec_row_counts
+    from sglang_spyre_backend.model_wrapper import default_token_buckets
+    from sglang_spyre_backend.prefill_buckets import prefill_buckets
+
+    args = runner.server_args
+    chunk = getattr(args, "chunked_prefill_size", None) or 0
+    budget = chunk if chunk > 0 else int(runner.model_config.context_len)
+    buckets = default_token_buckets(budget, int(getattr(args, "max_running_requests", 1) or 1))
+    # B > 1: B x the per-request rows, on a power-of-two ladder (empty at max_running_requests 1).
+    rows = set(spec_row_counts(args)) | set(spec_body_rows(args))
+    # SPYRE_PREFILL_BUCKETS: a prompt chunk pads to the next of these instead of the prefill bucket.
+    rows |= set(prefill_buckets(max(buckets)))
+    return sorted(set(buckets) | {r for r in rows if r < max(buckets)})
 
 
 def _defer_patch_until_class_exists(mr_mod) -> None:

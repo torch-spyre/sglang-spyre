@@ -43,6 +43,8 @@ CASES = (
 )
 ANSWER_LABELS = "ABCD"
 PARITY_THRESHOLD = 0.15
+# BENCH_LOGPROBS=1: record each measured request's output ids and top-2 logprobs per token (near-tie checks).
+LOGPROBS = os.environ.get("BENCH_LOGPROBS") == "1"
 
 
 def build_prompt(question: str, choices: list[str]) -> str:
@@ -89,7 +91,7 @@ def package_version(distribution: str) -> str:
 class _SGLang:
     name = "sglang"
 
-    def __init__(self, model: str, context_length: int):
+    def __init__(self, model: str, context_length: int, tp_size: int = 1):
         for k, v in dict(
             TORCH_DEVICE_BACKEND_AUTOLOAD="0",
             RANK="0",
@@ -113,10 +115,12 @@ class _SGLang:
             chunked_prefill_size=512,
             disable_radix_cache=True,
             disable_cuda_graph=True,
+            tp_size=tp_size,
             log_level="warning",
         )
 
     def generate(self, input_ids: list[int], max_new_tokens: int) -> str:
+        extra = dict(return_logprob=True, top_logprobs_num=2) if LOGPROBS else {}
         out = self.engine.generate(
             input_ids=input_ids,
             sampling_params={
@@ -124,7 +128,12 @@ class _SGLang:
                 "temperature": 0.0,
                 "ignore_eos": True,
             },
+            **extra,
         )
+        if LOGPROBS:
+            top = (out.get("meta_info") or {}).get("output_top_logprobs") or []
+            self.last_top2 = [[[float(lp), int(t)] for lp, t, *_ in step] if step else None for step in top]
+            self.last_ids = out.get("output_ids")
         return out["text"]
 
     def close(self):
@@ -134,24 +143,54 @@ class _SGLang:
 class _VLLM:
     name = "vllm"
 
-    def __init__(self, model: str, context_length: int):
-        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    def __init__(self, model: str, context_length: int, tp_size: int = 1):
+        if tp_size == 1:
+            os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         from vllm import LLM
 
+        extra = {}
+        self.profile_dir = os.environ.get("VLLM_SPYRE_PROFILE_DIR")
+        if self.profile_dir:
+            from vllm.config import ProfilerConfig
+
+            # The torch profiler with CPU + PrivateUse1 (Spyre) activities in every worker (torch-spyre docs).
+            extra["profiler_config"] = ProfilerConfig(
+                profiler="torch", torch_profiler_dir=self.profile_dir,
+                torch_profiler_activities=["CPU", "PrivateUse1"], torch_profiler_with_stack=False,
+                torch_profiler_use_gzip=False,
+            )
         self.llm = LLM(
             model=model,
             max_model_len=context_length,
             max_num_seqs=1,
-            tensor_parallel_size=1,
+            tensor_parallel_size=tp_size,
             max_num_batched_tokens=512,
+            **extra,
         )
 
     def generate(self, input_ids: list[int], max_new_tokens: int) -> str:
         from vllm import SamplingParams, TokensPrompt
 
-        sp = SamplingParams(max_tokens=max_new_tokens, temperature=0.0, ignore_eos=True)
+        sp = SamplingParams(
+            max_tokens=max_new_tokens, temperature=0.0, ignore_eos=True, logprobs=2 if LOGPROBS else None
+        )
         out = self.llm.generate(TokensPrompt(prompt_token_ids=input_ids), sp, use_tqdm=False)
+        if LOGPROBS:
+            res = out[0].outputs[0]
+            self.last_ids = list(res.token_ids)
+            self.last_top2 = [
+                sorted(([float(v.logprob), int(t)] for t, v in step.items()), reverse=True)[:2] if step else None
+                for step in (res.logprobs or [])
+            ]
         return out[0].outputs[0].text
+
+    def profiled(self, input_ids: list[int], max_new_tokens: int) -> None:
+        """One request under the workers' torch profiler (``VLLM_SPYRE_PROFILE_DIR``)."""
+        self.llm.start_profile()
+        try:
+            self.generate(input_ids, max_new_tokens)
+        finally:
+            self.llm.stop_profile()
 
     def close(self):
         pass
@@ -162,7 +201,7 @@ def run_framework(args) -> dict[str, Any]:
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     cases = load_cases(tokenizer)
-    runner = (_SGLang if args.framework == "sglang" else _VLLM)(args.model, args.context_length)
+    runner = (_SGLang if args.framework == "sglang" else _VLLM)(args.model, args.context_length, args.tp_size)
     results = []
     try:
         for case in cases:
@@ -178,6 +217,8 @@ def run_framework(args) -> dict[str, Any]:
                 t0 = time.perf_counter()
                 text = runner.generate(ids, args.max_new_tokens)
                 latency.append(time.perf_counter() - t0)
+            if getattr(runner, "profile_dir", None) and case is cases[min(1, len(cases) - 1)]:
+                runner.profiled(ids, args.max_new_tokens)
             decode = statistics.mean(latency) - statistics.mean(ttft)
             results.append(
                 {key: value for key, value in case.items() if key != "input_ids"}
@@ -193,6 +234,8 @@ def run_framework(args) -> dict[str, Any]:
                     "generated_text": text,
                     "predicted": first_letter(text),
                 }
+                | ({"output_ids": getattr(runner, "last_ids", None), "top2": getattr(runner, "last_top2", None)}
+                   if LOGPROBS else {})
             )
             print(
                 f"[{args.framework}] {case['subject']}: ttft={statistics.mean(ttft) * 1e3:.1f} ms "
@@ -296,6 +339,7 @@ def main() -> None:
         p.add_argument("--iterations", type=int, default=3)
         p.add_argument("--max-new-tokens", type=int, default=16)
         p.add_argument("--context-length", type=int, default=2048)
+        p.add_argument("--tp-size", type=int, default=1)
         p.add_argument("--output", type=Path, required=True)
     p = sub.add_parser("compare")
     p.add_argument("sglang_record", type=Path)

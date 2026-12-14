@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import sys
 
 # CRITICAL: spyreccl env vars must be set at MODULE IMPORT TIME, not in
 # init_backend(). libspyre_comms.so reads RANK/WORLD_SIZE/LOCAL_RANK/
@@ -17,6 +18,47 @@ os.environ.setdefault("RANK", "0")
 os.environ.setdefault("WORLD_SIZE", "1")
 os.environ.setdefault("LOCAL_RANK", "0")
 os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
+
+# Attention implementation gate (attn_select.py): the 3e880fc port, or the 0ccdbf6 legacy path on torch-spyre
+# builds without dynamic for_each_tile. Installed before any attention module can be imported; the choice itself
+# is made lazily at the first gated import.
+from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
+
+_attn_select.install()
+
+
+def _flash_attn_probe_compat() -> None:
+    """SGLang 0.5.23 x transformers 5.23: SGLang's ``_patch_flash_attn_availability`` (hf_transformers_patches,
+    written against transformers 5.19) replaces ``is_flash_attn_2_available`` with a no-argument lambda when a
+    bare ``flash_attn`` namespace is importable; transformers 5.23 calls it as
+    ``is_flash_attn_2_available(kernels_fallback_ok=...)`` (e.g. at GPT-Neo's import) and gets a TypeError.
+    Keep SGLang's answer (False) but accept any arguments, whether SGLang's patch ran already or runs later."""
+
+    def _false(*args, **kwargs):
+        return False
+
+    def _fix():
+        for name in ("transformers.utils", "transformers.utils.import_utils",
+                     "transformers.modeling_flash_attention_utils"):
+            mod = sys.modules.get(name)
+            fn = getattr(mod, "is_flash_attn_2_available", None) if mod is not None else None
+            code = getattr(fn, "__code__", None)
+            if code is not None and fn.__name__ == "<lambda>" and code.co_argcount == 0 and not code.co_flags & 0x0C:
+                setattr(mod, "is_flash_attn_2_available", _false)
+
+    try:
+        import sglang.srt.utils.hf_transformers_patches as hfp
+    except Exception:
+        return
+    orig = getattr(hfp, "_patch_flash_attn_availability", None)
+    if orig is not None and not getattr(orig, "_spyre_compat", False):
+        def patched():
+            orig()
+            _fix()
+
+        patched._spyre_compat = True
+        hfp._patch_flash_attn_availability = patched
+    _fix()
 
 
 def _install_device_module_stubs(spyre_mod) -> None:
@@ -62,11 +104,14 @@ def _install_device_module_stubs(spyre_mod) -> None:
     d["_sglang_stubs_installed"] = True
 
 
-def _install_when_imported(target: str, module: str, func: str) -> None:
+def _install_when_imported(
+    target: str, module: str, func: str, ready_attr: str = "HfModelConfigParser"
+) -> None:
     """Call ``module.func()`` once ``target`` has finished importing.
 
     activate() runs while ``sglang.srt.*`` is mid-import, so it must not import
     SGLang itself; a meta-path finder wraps the target's loader instead.
+    ``ready_attr`` marks an already-imported target as fully initialised.
     """
     import importlib
     import importlib.abc
@@ -79,7 +124,7 @@ def _install_when_imported(target: str, module: str, func: str) -> None:
         mod = sys.modules[target]
         if getattr(mod, "_spyre_hooked", False):
             return
-        if hasattr(mod, "HfModelConfigParser"):
+        if hasattr(mod, ready_attr):
             mod._spyre_hooked = True
             run()
             return
@@ -124,6 +169,14 @@ def activate():
         os.environ.setdefault("LOCAL_RANK", "0")
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
 
+        # spyre-inference 3e880fc __init__.register (#1636): on a PF device the hazard tracker with
+        # completed-read tracking is preferred; flex/torch-spyre read these when the runtime starts.
+        if os.environ.get("FLEX_DEVICE") == "PF":
+            for name in ("SPYRE_HAZARD_TRACKER", "SPYRE_HAZARD_COMPLETED_READS"):
+                os.environ.setdefault(name, "1")
+
+        _flash_attn_probe_compat()
+
         # spyre-inference's configure_threading (#678, #1254): clamp the CPU thread
         # pools and default OMP_WAIT_POLICY=PASSIVE before the scheduler process
         # is spawned, which reads them at its torch import.
@@ -138,8 +191,20 @@ def activate():
 
         # Probe: does torch_spyre import? That's enough to claim the platform —
         # device availability will be checked at init_backend() time.
+        # deterministic Spyre compiles (single-worker CP-SAT with a deterministic budget): env before torch_spyre
+        # is imported / workers are spawned, solver patch after (spyre_compile_guard; the STF P0 miscompile)
+        from sglang_spyre_backend import spyre_compile_guard
+
+        spyre_compile_guard.set_env_defaults()
         import torch
         import torch_spyre  # noqa: F401
+
+        try:
+            spyre_compile_guard.install()
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("Spyre compile guard skipped: %s", exc)
 
         # Install the CUDA-style Stream/Event/stream stubs on torch.spyre BEFORE
         # SGLang is imported. SGLang reads get_device_module(device).Event/.Stream
@@ -170,6 +235,36 @@ def activate():
             "sglang.srt.utils.hf_transformers.config",
             "sglang_spyre_backend.models",
             "install_config_hooks",
+        )
+
+        # --speculative-algorithm EAGLE_HARNESS (the eagle-harness plugin): its
+        # CUDA / Triton pieces get their Spyre forms as soon as the plugin has
+        # registered, in every process that loads sglang plugins.
+        _install_when_imported(
+            "eagle_harness.sglang.plugin",
+            "sglang_spyre_backend.eagle_harness_port",
+            "wrap_plugin_register",
+            ready_attr="register",
+        )
+
+        # --speculative-algorithm DFLASH with SPYRE_DFLASH=1 (dflash_worker): sglang's DFlashWorkerV2 with the
+        # Spyre DFlash2 drafter in place of its draft model runner.
+        _install_when_imported(
+            "sglang.srt.speculative.spec_info",
+            "sglang_spyre_backend.dflash_worker",
+            "install",
+            ready_attr="SpeculativeAlgorithm",
+        )
+
+        # TP collectives + spyreccl process groups. The scheduler builds its groups
+        # (scheduler.py -> bootstrap.init_parallel_runtime) before it imports
+        # model_runner, whose import is what runs init_backend(), so this must be
+        # installed as soon as bootstrap is imported.
+        _install_when_imported(
+            "sglang.srt.distributed.bootstrap",
+            "sglang_spyre_backend.distributed",
+            "install",
+            ready_attr="init_parallel_runtime",
         )
 
         return "sglang_spyre_backend.platform.SpyreSRTPlatform"

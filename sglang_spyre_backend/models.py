@@ -38,6 +38,7 @@ it needs no change.
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 from typing import Any
 
@@ -58,6 +59,7 @@ _GEMMA4_FULL_ATTENTION_ATTRS = {
 }
 _GEMMA4_TEXT_MODEL_TYPES = {"gemma4", "gemma4_text"}
 GEMMA4_TEXT_BACKBONE = "Gemma4ForCausalLM"
+GEMMA4_MULTIMODAL = "Gemma4ForConditionalGeneration"
 
 
 def repair_head_dim_access(config: Any) -> None:
@@ -77,6 +79,19 @@ def repair_head_dim_access(config: Any) -> None:
             values = {getattr(per_layer[i], src_attr) for i in full_idx}
             if len(values) == 1:
                 setattr(text_config, global_attr, values.pop())
+
+
+def _serve_vision(config: Any) -> bool:
+    """``SGLANG_SPYRE_VISION=1`` and a gemma-4 checkpoint with a vision tower: keep the
+    multimodal architecture (upstream's default for a vision checkpoint) instead of
+    pinning the text decoder."""
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+
+    return (
+        vision_gemma4.enabled()
+        and getattr(config, "model_type", None) in _GEMMA4_TEXT_MODEL_TYPES
+        and getattr(config, "vision_config", None) is not None
+    )
 
 
 def force_text_backbone(config: Any) -> Any:
@@ -137,11 +152,20 @@ def configure_gemma4_moe_layers(layers) -> int:
                 activation="gelu_tanh",
                 routing="full_softmax",
                 prepare_down_weight=partial(_fold_gemma4_expert_scale, scale=moe.per_expert_scale),
+                # spyre-inference #1632: four experts per trip for 128..512-token batches
+                # (at 1,024 tokens four are slower than one at TP 4 shapes).
+                expert_group=4,
+                expert_group_tokens=(128, 512),
             ),
             top_k=moe.topk.topk_config.top_k,
         )
         moe._spyre_moe = True
         moe._spyre_moe_key = f"moe.{moe.layer_id}"
+        # Built here, outside any trace: with SPYRE_SHARED_LAYER_GRAPHS (reference-typed LayerName) an opaque
+        # object created inside the block graph is a graph break (one per layer per decode step).
+        from sglang_spyre_backend.opaque import LayerName
+
+        moe._spyre_moe_ln = LayerName(moe._spyre_moe_key)
         configured += 1
     if configured:
         logger.info("Spyre: configured %d Gemma-4 MoE layers.", configured)
@@ -159,10 +183,86 @@ def _gemma4_moe_forward(self, hidden_states: torch.Tensor, router_logits: torch.
     from sglang_spyre_backend.opaque import LayerName
 
     num_tokens, hidden_dim = hidden_states.shape
-    out = torch.ops.sglang_spyre.moe_forward(
-        hidden_states, router_logits, LayerName(self._spyre_moe_key)
-    )
+    if (
+        torch.compiler.is_compiling()
+        and num_tokens % self.experts.spyre_moe_stick == 0
+        and _moe_in_graph()
+    ):
+        # spyre-inference SpyreMoERunner / apply_monolithic: a stick-aligned batch traces the
+        # experts into the block graph (grouped loop, #1630/#1632); other batches stay opaque (#1175).
+        from sglang_spyre_backend.moe import spyre_moe_forward_in_graph
+
+        return spyre_moe_forward_in_graph(self.experts, hidden_states, router_logits).view(num_tokens, hidden_dim)
+    from sglang_spyre_backend.opaque import SHARED_LAYER_GRAPHS
+
+    name = self._spyre_moe_ln if SHARED_LAYER_GRAPHS else LayerName(self._spyre_moe_key)
+    out = torch.ops.sglang_spyre.moe_forward(hidden_states, router_logits, name)
     return out.view(num_tokens, hidden_dim)
+
+
+def _gemma4_next_stream_one_allreduce(self, hidden_states, residual, per_layer_input, forward_batch):
+    """``Gemma4DecoderLayer._next_stream`` with the dense-MLP and MoE partials reduced together.
+
+    spyre-inference #1305 (``_fused_ffn_forward``): each part feeds its own RMSNorm, so they cannot
+    be summed first, but one all-reduce of the two stacked replaces two. Same math as SGLang's
+    unfused path otherwise; layers with PLE or without the MoE block keep SGLang's forward.
+    """
+    from sglang.srt.layers.layer_boundary import SumGroup
+
+    if not self.enable_moe_block or getattr(self, "has_ple", False) or not _one_allreduce_applies():
+        return self._sglang_next_stream(hidden_states, residual, per_layer_input, forward_batch)
+    mlp_part = self.mlp(hidden_states)
+    router_logits = self.router(residual)
+    moe_part = self.moe(self.pre_feedforward_layernorm_2(residual), router_logits)
+    mlp_out, moe_out = self.ffn_boundary.sum_part(
+        torch.stack((mlp_part, moe_part)), forward_batch, SumGroup.TP
+    ).unbind(0)
+    hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
+    hidden_states = self.post_feedforward_layernorm(hidden_states) + residual
+    return hidden_states * self.layer_scalar
+
+
+_MOE_IN_GRAPH: list = []
+
+
+def _moe_in_graph() -> bool:
+    """``SPYRE_MOE_IN_GRAPH`` = 1 | 0 | auto (default): auto traces stick-aligned MoE batches into the
+    block graph only on torch-spyre >= 57f6bd95 (dev765, the pf/pf3 stack), which carries
+    torch-spyre#6270 (LX accumulators); without it upstream measured the grouped loop 0.72x."""
+    if not _MOE_IN_GRAPH:
+        v = os.environ.get("SPYRE_MOE_IN_GRAPH", "auto")
+        if v == "auto":
+            from sglang_spyre_backend.attn_select import torch_spyre_runs_port
+
+            _MOE_IN_GRAPH.append(bool(torch_spyre_runs_port()))
+        else:
+            _MOE_IN_GRAPH.append(v == "1")
+    return _MOE_IN_GRAPH[0]
+
+
+_ONE_ALLREDUCE: list = []
+
+
+def _one_allreduce_applies() -> bool:
+    """Cached (decided once per process, outside the traced blocks' concern): TP > 1 and the MoE output owes exactly the dense MLP's TP sum: no EP, MoE-TP = TP, and the
+    experts did not already sum it (then stacking would sum it twice)."""
+    if _ONE_ALLREDUCE:
+        return _ONE_ALLREDUCE[0]
+    if os.environ.get("SPYRE_GEMMA4_ONE_ALLREDUCE", "1") != "1":
+        _ONE_ALLREDUCE.append(False)
+        return False
+    from sglang.srt.layers.moe.utils import post_experts_output_is_complete
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    _ONE_ALLREDUCE.append(
+        p.tp_size > 1
+        and p.moe_ep_size == 1
+        and p.moe_tp_size == p.tp_size
+        and not post_experts_output_is_complete(is_tp_path=True)
+    )
+    logger.info("Spyre gemma-4: dense-MLP + MoE outputs in one all-reduce: %s", _ONE_ALLREDUCE[0])
+    return _ONE_ALLREDUCE[0]
 
 
 _INSTALLED = False
@@ -198,8 +298,27 @@ def install() -> None:
 
         Gemma4MoE._sglang_forward = Gemma4MoE.forward
         Gemma4MoE.forward = _gemma4_moe_forward
+        from sglang.srt.models.gemma4_causal import Gemma4DecoderLayer
+
+        Gemma4DecoderLayer._sglang_next_stream = Gemma4DecoderLayer._next_stream
+        Gemma4DecoderLayer._next_stream = _gemma4_next_stream_one_allreduce
     except ImportError:
         logger.debug("SGLang has no gemma4_causal; skipping the gemma-4 MoE adaptation")
+    from sglang_spyre_backend import qwen3_5
+
+    qwen3_5.install()
+    from sglang_spyre_backend import qwen3_dense
+
+    qwen3_dense.install()  # one compiled graph per Qwen3 layer (no layer_boundary graph breaks)
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+    from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
+
+    vision_gemma4.install()
+    vision_mistral3.install()
+    from sglang_spyre_backend import gemma4_plain, mistral
+
+    mistral.install()
+    gemma4_plain.install()
     _INSTALLED = True
 
 
@@ -220,13 +339,22 @@ def _patch_config_parse() -> None:
         def from_pretrained(*args, **kw):
             cfg = real_from_pretrained(*args, **kw)
             repair_head_dim_access(cfg)
+            if _serve_vision(cfg):
+                # SGLang's own Gemma4ForConditionalGeneration, its vision tower swapped for the
+                # Spyre port (vision.gemma4_mm); SGLang normalizes the multimodal config itself.
+                return cfg
             return force_text_backbone(cfg)
 
         AutoConfig.from_pretrained = from_pretrained
         try:
-            return original_parse(self, model, trust_remote_code, revision, **kwargs)
+            config = original_parse(self, model, trust_remote_code, revision, **kwargs)
         finally:
             AutoConfig.from_pretrained = real_from_pretrained
+        # Applied to the parsed result: SGLang 0.5.23 loads hybrid configs
+        # (qwen3_5) through _try_load_raw_mamba_config, not AutoConfig.
+        from sglang_spyre_backend.qwen3_5 import force_text_only
+
+        return force_text_only(config)
 
     parser_cls.parse = parse
     parser_cls._spyre_patched = True
@@ -234,15 +362,36 @@ def _patch_config_parse() -> None:
 
 def post_load(model: torch.nn.Module) -> None:
     """Load-time adaptations that need the loaded weights (upstream load fix-ups)."""
+    from sglang_spyre_backend import qwen3_5
+
+    if qwen3_5.is_qwen3_5(model):
+        # Host-side GDN params and the regrouped attention projections, before
+        # the weights are transposed and moved; the RoPE cache goes to Spyre.
+        qwen3_5.post_load(model, device=torch.device("spyre"), dtype=torch.float16)
     body = getattr(model, "model", None)
     layers = getattr(body, "layers", None) if body is not None else None
-    if layers is not None and type(model).__name__ == GEMMA4_TEXT_BACKBONE:
-        is_moe = getattr(model.config, "enable_moe_block", False)
+    from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+    from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
+
+    # The multimodal model's text half: ``model.model`` aliases its ``language_model``.
+    vision_gemma4.post_load(model)
+    vision_mistral3.post_load(model)
+    from sglang_spyre_backend import mistral
+
+    mistral.post_load(model)
+    if layers is not None and type(model).__name__ in (GEMMA4_TEXT_BACKBONE, GEMMA4_MULTIMODAL):
+        is_moe = getattr(getattr(model.config, "text_config", model.config), "enable_moe_block", False)
         if not configure_gemma4_moe_layers(layers) and is_moe:
             raise RuntimeError(
                 "gemma-4 MoE checkpoint, but no decoder layer exposes `moe`: SGLang has "
                 "moved it; update configure_gemma4_moe_layers."
             )
+        _one_allreduce_applies()  # decide before the blocks are traced
+        if _moe_in_graph():
+            # The in-graph expert loop is a for_each_tile scan whose while_loop lowering reads the
+            # loop index with .item(); the block graphs compile without fullgraph, which then needs
+            # capture_scalar_outputs (spyre-inference model_wrapper.py embed_multimodal, same reason).
+            torch._dynamo.config.capture_scalar_outputs = True
         for decoder in layers:
             moe = getattr(decoder, "moe", None)
             if moe is not None and getattr(moe, "_spyre_moe", False):

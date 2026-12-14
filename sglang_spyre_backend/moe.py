@@ -108,6 +108,17 @@ class SpyreMoERecipe:
     activation: Literal["gelu_tanh", "silu"]
     routing: Literal["full_softmax", "topk_softmax"]
     prepare_down_weight: Callable[[torch.Tensor], torch.Tensor] | None = None
+    # spyre-inference #1630: G experts per trip of the traced all-expert loop for stick-aligned
+    # batches of ``expert_group_tokens`` = (fewest, most) tokens; other batches run one.
+    expert_group: int = 1
+    expert_group_tokens: tuple[int, int] | None = None
+
+    def experts_per_trip(self, tokens: int) -> int:
+        """Experts per trip of the traced all-expert loop for a batch of ``tokens``."""
+        if self.expert_group == 1 or self.expert_group_tokens is None:
+            return 1
+        fewest, most = self.expert_group_tokens
+        return self.expert_group if fewest <= tokens <= most else 1
 
 
 @cache
@@ -330,6 +341,7 @@ def _moe_persistent_in_graph(
     up: torch.Tensor,
     down: torch.Tensor,
     activation: str,
+    group: int = 1,
 ) -> torch.Tensor:
     """``_moe_persistent`` inside a block graph, where nothing names x's token axis."""
     from torch_spyre._inductor.propagate_hints import spyre_hint
@@ -343,6 +355,25 @@ def _moe_persistent_in_graph(
         activated = _activation(torch.matmul(x, gate_tile), torch.matmul(x, up_tile), activation)
         return acc + torch.matmul(activated, down_tile) * route_tile, None
 
+    if group > 1:
+        # spyre-inference #1630 (moe.py _moe_persistent_in_graph): a trip's tiles carry G experts
+        # on a leading axis, which the body's ops broadcast over. One core map {G, T} serves x's
+        # per-group copy, the trip and the accumulators.
+        from torch_spyre._inductor import config as spyre_config
+
+        cores = spyre_config.sencores
+        with spyre_hint(named_dims=["G", "T", "C"], work_div={"G": group, "T": cores // group}):
+            x_groups = x.expand(group, *x.shape).contiguous()
+            result, _ = for_each_tile(
+                expert_body,
+                (x_groups, route, gate, up, down),
+                dims=(None, 0, 0, 0, 0),
+                tile_size=group,
+                init=x.new_zeros(group, *x.shape),
+            )
+        with spyre_hint(named_dims=["T", "C"], work_div={"T": cores}):
+            return result.sum(0)
+
     # Loop-body ops only receive this scope's hints, so T is named here; every body op stays
     # at [1, T, C] (C is M or H) so one name list fits them all.
     init = torch.zeros_like(x).unsqueeze(0)
@@ -354,7 +385,9 @@ def _moe_persistent_in_graph(
             tile_size=1,
             init=init,
         )
-    return result.squeeze(0)
+    # spyre-inference 3219d34 (torch-spyre#6062): at TP>1 an all-reduce of the
+    # squeeze(0) view kept only each rank's partial; the sum is a fresh buffer.
+    return result.sum(dim=0)
 
 
 def _gathered(layer: Any, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
@@ -509,6 +542,8 @@ def _chunk_pool_alias(pool: torch.Tensor, chunks: int) -> torch.Tensor:
     from torch_spyre import _C
     from torch_spyre._C import SpyreTensorLayout, get_device_dtype
 
+    from sglang_spyre_backend.ops.layout import device_layout
+
     experts, contract, free = pool.shape
     if contract % chunks:
         raise ValueError(f"gate/up contract dim {contract} must divide into {chunks} chunks")
@@ -516,15 +551,19 @@ def _chunk_pool_alias(pool: torch.Tensor, chunks: int) -> torch.Tensor:
     device_dtype = get_device_dtype(pool.dtype)
     _check_pool_layout(
         pool,
-        SpyreTensorLayout(
-            [experts, contract, free // eps, eps], [contract * free, free, eps, 1], device_dtype
+        device_layout(
+            [experts, contract, free // eps, eps],
+            [contract * free, free, eps, 1],
+            device_dtype,
+            {(0,): experts, (1,): contract, (2, 3): free},
         ),
     )
     c4 = contract // chunks
-    layout = SpyreTensorLayout(
+    layout = device_layout(
         [experts * chunks, c4, free // eps, eps],
         [c4 * free, free, eps, 1],
         device_dtype,
+        {(0,): experts * chunks, (1,): c4, (2, 3): free},
     )
     return _C.reinterpret_tensor_with_layout(
         pool,
@@ -651,9 +690,57 @@ def configure_spyre_moe_layer(
         raise NotImplementedError("Spyre MoE backend requires local experts (ep_size=1).")
     if not renormalize:
         raise NotImplementedError("Spyre MoE backend requires normalized top-k routing weights.")
+    if recipe.expert_group != 1:
+        fewest, most = recipe.expert_group_tokens or (0, 0)
+        if recipe.expert_group < 1 or not 1 <= fewest <= most:
+            raise ValueError(
+                f"SpyreMoERecipe.expert_group={recipe.expert_group} needs expert_group_tokens="
+                f"(fewest, most) with 1 <= fewest <= most, got {recipe.expert_group_tokens}."
+            )
+        if not _expert_group_fits(layer, recipe.expert_group):
+            # The core count belongs to the deployment, so the recipe's group yields to it.
+            logger.warning("Spyre MoE: %d experts per trip do not fit this layer; one per trip.",
+                           recipe.expert_group)
+            from dataclasses import replace
+
+            recipe = replace(recipe, expert_group=1)
     layer.spyre_moe_recipe = recipe
     layer.spyre_moe_regions = {}
     layer.top_k = top_k
+
+
+def _expert_group_fits(layer: torch.nn.Module, group: int) -> bool:
+    """spyre-inference #1630: a traced batch is whole sticks of tokens the cores split evenly."""
+    try:
+        from torch_spyre._C import get_elem_in_stick
+        from torch_spyre._inductor import config as spyre_config
+    except ImportError:
+        return False
+    cores = spyre_config.sencores
+    experts = int(getattr(layer, "num_local_experts", 0) or 0)
+    return (
+        1 <= group <= cores
+        and experts % group == 0
+        and cores % group == 0
+        and get_elem_in_stick(torch.float16) % cores == 0
+    )
+
+
+def spyre_moe_forward_in_graph(
+    layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
+) -> torch.Tensor:
+    """Upstream ``apply_monolithic``'s traced branch (stick-aligned batches inside the block graph):
+    the persistent form inline, routing in the logits' dtype (an in-graph fp32 softmax cannot be
+    lowered), G experts per trip from the recipe (#1630/#1632)."""
+    recipe = layer.spyre_moe_recipe
+    if recipe.routing == "full_softmax":
+        route = _route(layer, _probs(router_logits, router_logits.dtype))
+    else:
+        route = _route_selected(layer, _topk_probs(router_logits, layer.top_k))
+    return _moe_persistent_in_graph(
+        x, route, layer.spyre_moe_gate, layer.spyre_moe_up, layer.spyre_moe_down,
+        recipe.activation, group=recipe.experts_per_trip(x.shape[0]),
+    )
 
 
 def prepare_moe_layer(layer: torch.nn.Module) -> None:

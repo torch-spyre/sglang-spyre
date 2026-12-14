@@ -13,6 +13,15 @@ Requires SGLang importable (torch + sglang). Skips cleanly if not present, so
 it is safe to collect anywhere; run it on the dev pod for real coverage.
 """
 
+import pytest as _pytest  # noqa: E402
+
+from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
+
+if _attn_select.legacy():  # spyre-inference 3e880fc port tests; tests/legacy_attn/ covers the legacy path
+    _pytest.skip("3e880fc attention-port test: this process runs the legacy path (attn_select)",
+                 allow_module_level=True)
+
+
 import importlib
 import importlib.util
 
@@ -28,18 +37,13 @@ def test_paged_attention_uses_framework_neutral_port():
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
     from sglang_spyre_backend.attention import SpyreAttentionBackend
-    from sglang_spyre_backend.ops import (
-        batched_decode_head_major,
-        page_attn_head_major_decode,
-        page_attn_head_major_prefill,
-        reshape_and_cache_head_major,
-    )
+    from sglang_spyre_backend.ops import batched_decode, page_attn_prefill, reshape_and_cache
 
     assert issubclass(SpyreAttentionBackend, AttentionBackend)
-    assert callable(page_attn_head_major_prefill.page_attn_head_major_prefill_kernel)
-    assert callable(page_attn_head_major_decode.page_attn_head_major_decode_kernel)
-    assert callable(batched_decode_head_major.batched_decode_head_major_kernel)
-    assert callable(reshape_and_cache_head_major.reshape_and_cache_head_major_kernel)
+    # spyre-inference 3e880fc: one prefill kernel and one batched decode kernel (#1826).
+    assert callable(page_attn_prefill.page_attn_prefill_kernel)
+    assert callable(batched_decode.batched_decode_kernel)
+    assert callable(reshape_and_cache.reshape_and_cache_kernel)
 
 
 def test_kv_pool_is_real_subclass():

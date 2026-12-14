@@ -1,10 +1,44 @@
 """Spyre device mixin — device identity and basic operations."""
 
-from typing import Optional
+import os
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
 import torch
 
 from sglang.srt.platforms.device_mixin import DeviceMixin, PlatformEnum
+
+# libspyre_comms reads these at dlopen, so each TP rank's process must inherit its
+# own values at spawn (spyre-inference's TorchSpyreWorker.init_device sets them the
+# same way, spyre_worker.py:168-171).
+_COMMS_ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE")
+# The parent records the TP size here in apply_server_args_defaults; spawned
+# scheduler processes inherit it.
+TP_SIZE_ENV = "SGLANG_SPYRE_TP_SIZE"
+
+
+def spyre_tp_size() -> int:
+    return int(os.environ.get(TP_SIZE_ENV, "1"))
+
+
+@contextmanager
+def comms_env_for_rank(rank: int, world_size: int) -> Iterator[None]:
+    """Set the libspyre_comms env for one rank while its process is spawned.
+
+    The child copies os.environ at ``Process.start()``; the parent's values are
+    restored afterwards so the next rank (and the parent itself) are unaffected.
+    """
+    saved = {k: os.environ.get(k) for k in _COMMS_ENV}
+    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(world_size)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 # Off-chip memory per Spyre chip (128 GB on 1.0, 96 GB per chip on 1.5).
 # We report the 1.5 single-chip value as a conservative default; the
@@ -40,6 +74,18 @@ class SpyreDeviceMixin(DeviceMixin):
     #   - get_device_capability():  base raise is fine (no Spyre capability) → omitted.
     #   - get_available_memory():   derived from get_device_total_memory above → omitted.
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def reindex_device_id(self, device_id: int) -> Iterator[int]:
+        """Wraps each scheduler ``Process.start()`` (utils/common.py
+        maybe_reindex_device_id, enabled by SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS).
+
+        Spyre keeps every card visible and selects one by LOCAL_RANK, so the id is
+        not remapped to 0; only the per-rank comms env is set for the child.
+        apply_server_args_defaults guarantees gpu_id == tp_rank.
+        """
+        with comms_env_for_rank(device_id, spyre_tp_size()):
+            yield device_id
 
     def get_device(self, local_rank: int) -> torch.device:
         return torch.device("spyre", local_rank)

@@ -9,9 +9,10 @@ The reference points used in this doc:
   (`github.com/torch-spyre/spyre-inference`). The behaviour described here
   is the post-V1 plugin model. Spyre's `wiki/stack/vllm.md` page documents
   an older snapshot from before the V1 refactor and is being rewritten.
-- **SGLang**: release `0.5.21`, plus this repo (`torch-spyre/sglang-spyre`),
-  an out-of-tree platform plugin synchronized with spyre-inference
-  `0ccdbf6` (2026-10-30). §5 and [`BENCHMARK.md`](../BENCHMARK.md) carry the
+- **SGLang**: release `0.5.23` (since 2026-12; see `compatibility.toml`), plus
+  this repo (`torch-spyre/sglang-spyre`), an out-of-tree platform plugin. The
+  measurements in §5 and [`BENCHMARK.md`](../BENCHMARK.md) were taken at the
+  earlier baseline (SGLang 0.5.21, spyre-inference `0ccdbf6`, 2026-10-30): the
   measured model support and the SGLang-vs-vLLM comparison at that baseline;
   the older Granite-1B TPS figures in §4 are prototype validation numbers.
 

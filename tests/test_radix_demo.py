@@ -37,7 +37,7 @@ def main():
     print(f"  Platform:       {type(current_platform).__name__}")
     print(f"  Model:          {MODEL}")
     print(f"  Out-of-tree:    {current_platform.is_out_of_tree()}")
-    print(f"  KV pool class:  {current_platform.get_mha_kv_pool_cls().__name__}")
+    print(f"  KV pool class:  {current_platform.get_kv_pool_cls(kind="mha").__name__}")
     print(f"  Default attn:   {current_platform.get_default_attention_backend()}")
     print(f"{'='*60}\n")
 

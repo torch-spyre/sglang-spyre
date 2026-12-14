@@ -14,7 +14,39 @@
 
 """Device layout for the paged KV cache, and the stick geometry its index rows follow."""
 
+import functools
+
 import torch
+
+
+@functools.cache
+def layout_takes_valid_elements() -> bool:
+    """torch-spyre >= 57f6bd95 (spyre-inference 51cf3c5) requires ``valid_elements`` on explicit layouts."""
+    from torch_spyre._C import SpyreTensorLayout
+
+    return "valid_elements" in (SpyreTensorLayout.__init__.__doc__ or "")
+
+
+def device_layout(device_size, stride_map, device_dtype, valid_elements, **kwargs):
+    """``SpyreTensorLayout(device_size, stride_map, device_dtype, ...)`` on either torch-spyre API.
+
+    ``valid_elements`` maps device-dim groups to logical sizes, as spyre-inference 3e880fc passes them.
+    Broadcast (stick-padding) dims use stride 0 on the new API and -1 on the old (cab4721) one.
+    """
+    from torch_spyre._C import SpyreTensorLayout
+
+    if layout_takes_valid_elements():
+        return SpyreTensorLayout(
+            device_size=list(device_size),
+            stride_map=list(stride_map),
+            device_dtype=device_dtype,
+            valid_elements=valid_elements,
+            **kwargs,
+        )
+    old_strides = [-1 if st == 0 else st for st in stride_map]
+    return SpyreTensorLayout(
+        device_size=list(device_size), stride_map=old_strides, device_dtype=device_dtype, **kwargs
+    )
 
 # Elements per stick for int32 (128-byte stick / 4 bytes). Page-index rows are
 # padded to this width so each row starts on a stick boundary; see
@@ -26,14 +58,15 @@ def slot_major_kv_layout(num_slots: int, num_kv_heads: int, head_size: int, dtyp
     """Slot-axis-outermost layout. The default tiled layout spreads the slot index
     across two device dims, making the indirect store write to the wrong rows
     (torch-spyre#3705)."""
-    from torch_spyre._C import SpyreTensorLayout, get_device_dtype, get_elem_in_stick
+    from torch_spyre._C import get_device_dtype, get_elem_in_stick
 
     eps = get_elem_in_stick(dtype)
     sticks = (head_size + eps - 1) // eps
-    return SpyreTensorLayout(
-        device_size=[num_slots, num_kv_heads, sticks, eps],
-        stride_map=[num_kv_heads * sticks * eps, sticks * eps, eps, 1],
-        device_dtype=get_device_dtype(dtype),
+    return device_layout(
+        [num_slots, num_kv_heads, sticks, eps],
+        [num_kv_heads * sticks * eps, sticks * eps, eps, 1],
+        get_device_dtype(dtype),
+        {(0,): num_slots, (1,): num_kv_heads, (2, 3): head_size},
     )
 
 
@@ -45,12 +78,14 @@ def temporary_chunk_major_page_index_layout(num_chunks: int, entries_per_chunk: 
     Remove this layout and its upload/kernel branches once the native 2-D index
     compiles, returns correct values and splits across cores in emitted code.
     """
-    from torch_spyre._C import SpyreTensorLayout, get_device_dtype
+    from torch_spyre._C import get_device_dtype
 
-    return SpyreTensorLayout(
+    # spyre-inference 3e880fc v1/attention/ops/layout.py: broadcast dims as stride 0 + valid_elements.
+    return device_layout(
         [num_chunks, 1, entries_per_chunk, INT32_ELEMS_PER_STICK],
-        [entries_per_chunk, -1, 1, -1],
+        [entries_per_chunk, 0, 1, 0],
         get_device_dtype(torch.int32),
+        {(0,): num_chunks, (2,): entries_per_chunk, (1, 3): 1},
     )
 
 
@@ -64,19 +99,15 @@ def head_major_kv_layout(num_pages: int, block_size: int, head_size: int, dtype:
     A float8 cache is tagged QFP8CH, the in-stick order ``spyre.qfp8ch`` writes and the
     fp8 -> fp16 read expects.
     """
-    from torch_spyre._C import (
-        ElementArrangement,
-        SpyreTensorLayout,
-        get_device_dtype,
-        get_elem_in_stick,
-    )
+    from torch_spyre._C import ElementArrangement, get_device_dtype, get_elem_in_stick
 
     eps = get_elem_in_stick(dtype)
     sticks = (head_size + eps - 1) // eps
-    return SpyreTensorLayout(
-        device_size=[num_pages, block_size, sticks, eps],
-        stride_map=[block_size * head_size, head_size, eps, 1],
-        device_dtype=get_device_dtype(dtype),
+    return device_layout(
+        [num_pages, block_size, sticks, eps],
+        [block_size * head_size, head_size, eps, 1],
+        get_device_dtype(dtype),
+        {(0,): num_pages, (1,): block_size, (2, 3): head_size},
         element_arrangement=(
             ElementArrangement.QFP8CH
             if dtype == torch.float8_e4m3fn
