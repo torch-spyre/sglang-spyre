@@ -62,6 +62,17 @@ and the GDN delta form). The best known lossless config is the STF planner pick 
 fp8 drafter (mlp, fc): `TREE=16 DELTA=1 FOLD=1 SPYRE_GDN_TREE_DELTA_SPLIT3=1 SPYRE_GDN_DROP_STALE_DEFERRED=1
 SPYRE_DFLASH_TP_MLP=1 SPYRE_DFLASH_FP8=1 SPYRE_DFLASH_FP8_PARTS=mlp,fc BENCH=realistic`.
 
+On torch-spyre 57f6bd95 (RPM bundle main_snap_2026_12_03_01) the depth-8 delta commit (`delta:c1x16d8sV3`, FOLD=0)
+and the G3 fold at depth 8/16 (FOLD=1) lower wrong when they read the verify graph's outputs: the k scratch
+(`k_hi`, `k_lo`) arrives with element arrangement `FP32_TO_DL16` (the in-graph fp32 -> hi/lo split), every other
+input has the upload layout. Set `SPYRE_GDN_DELTA_CANON_COMMIT=1`: the commit (and the folded commit) inputs whose
+device layout differs from a fresh upload's are copied into upload-layout tensors first (exact, 2 eager copies per
+layer commit; the graphs get their own tags, e.g. `c1x16d8sV3C`). `SPYRE_GDN_DELTA_LAYOUT_LOG=1` prints the layouts
+(`GDN_DELTA_COMMIT_LAYOUTS`). An alternative form, `SPYRE_GDN_DELTA_COMMIT_CHUNK=4` (with the canon flag), commits
+the accepted path as depth-4 chunk launches (`tree_delta_commit_chunk_graph`). `tests/spyre_gdn_tree_delta_probe.py
+--part dcommit_serving` replays serving's dataflow (card verify -> commit) on one card; its raw-layout arm needs
+`--allow-known-wrong`.
+
 ## EAGLE-4 harness: Qwen3.8-27B TP 4
 
 `tests/run_eagle4_tp4.sh` (eagle-venv: the eagle-hq SGLang fork with the eagle-harness plugin; the Spyre forms of its
