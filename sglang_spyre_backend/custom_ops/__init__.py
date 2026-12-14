@@ -217,6 +217,12 @@ def _install_post_load_hook() -> None:
             # rest of the body follows, with RoPE and the embedding kept on CPU.
             move_model_to_spyre(self.model)
             bodify_model_for_spyre(self.model, _body_buckets(self))
+            # Compile the vision tower's budgets now that it is on the card (upstream warmup).
+            from sglang_spyre_backend.vision import gemma4_mm as vision_gemma4
+            from sglang_spyre_backend.vision import mistral3_mm as vision_mistral3
+
+            vision_gemma4.warmup(self.model)
+            vision_mistral3.warmup(self.model)
             from sglang_spyre_backend.eagle_harness_port import place_eagle4_draft_embed
 
             place_eagle4_draft_embed(self.model)
