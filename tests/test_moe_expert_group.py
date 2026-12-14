@@ -9,9 +9,15 @@ import torch_spyre  # noqa: E402,F401  (registers the spyre ops for_each_tile's 
 from sglang_spyre_backend.attn_select import torch_spyre_runs_port  # noqa: E402
 from sglang_spyre_backend.moe import SpyreMoERecipe, _moe_persistent_in_graph  # noqa: E402
 
-# On older torch-spyre (cab4721, dev505) an eager for_each_tile compiles through the device and starts
-# the Spyre runtime; the grouped loop is only enabled from dev765 on (models._moe_in_graph) anyway.
-needs_port_stack = pytest.mark.skipif(not torch_spyre_runs_port(), reason="needs torch-spyre >= 57f6bd95")
+# An eager for_each_tile compiles through torch-spyre's lazy PrivateUse1 path, which starts the Spyre
+# runtime (the CPU suite's card guard refuses it, on cab4721 and 57f6bd95 alike): this is a card test,
+# run only with SPYRE_CARD_TESTS=1 on a pinned card; the grouped loop also needs torch-spyre >= 57f6bd95.
+import os  # noqa: E402
+
+needs_port_stack = pytest.mark.skipif(
+    os.environ.get("SPYRE_CARD_TESTS") != "1" or not torch_spyre_runs_port(),
+    reason="card test (SPYRE_CARD_TESTS=1) on torch-spyre >= 57f6bd95",
+)
 
 
 @needs_port_stack
