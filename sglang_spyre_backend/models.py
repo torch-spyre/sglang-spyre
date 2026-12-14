@@ -306,9 +306,10 @@ def install() -> None:
 
     vision_gemma4.install()
     vision_mistral3.install()
-    from sglang_spyre_backend import mistral
+    from sglang_spyre_backend import gemma4_plain, mistral
 
     mistral.install()
+    gemma4_plain.install()
     _INSTALLED = True
 
 
