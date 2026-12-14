@@ -465,6 +465,9 @@ def load_plugins() -> None:
     if importlib.util.find_spec("eagle_harness") is not None:  # eagle-venv; stock SGLang (sgl-venv) has no plugin
         assert eagle_harness_port._INSTALLED, "the eagle-harness plugin did not register (hook_problems?)"
     qwen3_5.install()
+    from sglang_spyre_backend import qwen3_dense
+
+    qwen3_dense.install()
     custom_ops._install_post_load_hook()
     _PLUGINS[0] = True
 

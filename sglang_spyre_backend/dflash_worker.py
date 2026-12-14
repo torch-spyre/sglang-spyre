@@ -128,6 +128,17 @@ def spyre_dflash_worker_cls():
             from sglang_spyre_backend.eagle_harness_port import install_host_spec_ops
 
             install_host_spec_ops()  # torch forms of the spec-v2 decode prep's Triton helpers (no Triton driver)
+            if os.environ.get("SPYRE_EAGLE_ROUND_LOG"):  # the round log's target-verify time
+                fwd = target_worker.forward_batch_generation
+
+                def timed(*a, _fwd=fwd, **k):
+                    t = time.perf_counter()
+                    out = _fwd(*a, **k)
+                    if k.get("is_verify"):
+                        self._verify_ms = 1e3 * (time.perf_counter() - t)
+                    return out
+
+                target_worker.forward_batch_generation = timed
 
             self.server_args = server_args
             self.gpu_id = gpu_id
@@ -405,6 +416,12 @@ def spyre_dflash_worker_cls():
 
                     rec["draft_ids_md5"] = hashlib.md5(last["ids"].to(torch.int64).numpy().tobytes()).hexdigest()[:12]
                     rec["draft_scores_md5"] = hashlib.md5(last["scores"].float().numpy().tobytes()).hexdigest()[:12]
+                xp = getattr(self._drafter, "xp_detail", None)
+                if xp:
+                    rec.update({k: round(v, 3) for k, v in xp.items()})
+                vt = getattr(self, "_verify_ms", None)
+                if vt is not None:
+                    rec["target_verify_ms"] = round(vt, 3)
                 if self._drafter.timing_detail:
                     rec.update({f"draft_{k}": round(v, 3) for k, v in self._drafter.timing_detail.items()})
                 self._drafter.timing.clear()
