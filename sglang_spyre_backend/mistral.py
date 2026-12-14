@@ -103,6 +103,7 @@ def install() -> None:
     _register_op()
     Ministral3Attention._sglang_forward = Ministral3Attention.forward
     Ministral3Attention.forward = _spyre_ministral3_attention_forward
+    install_plain_decoder()
     _INSTALLED = True
 
 
@@ -119,3 +120,63 @@ def post_load(model) -> None:
 
 
 __all__ = ["install", "post_load", "reset_llama4_scale_cache"]
+
+
+# ---------------------------------------------------------------------------
+# Plain (hidden, residual) decoder loop for Ministral-3 (finish/spec a0c61e1's Qwen3 treatment): SGLang
+# 0.5.23's Llama layers carry the residual stream and TP sums in layer_boundary objects, which dynamo cannot
+# trace, so each compiled block breaks at its boundaries. Same math; SPYRE_MINISTRAL3_PLAIN_DECODER=0 restores
+# SGLang's forwards. Aux capture / PP fall back to them.
+# ---------------------------------------------------------------------------
+
+
+def _reduce_if_partial(x: torch.Tensor, linear) -> torch.Tensor:
+    from sglang_spyre_backend.qwen3_5 import _reduce
+
+    return x if getattr(linear, "reduce_results", False) else _reduce(x)
+
+
+def ministral3_layer_forward(self, positions, hidden_states, forward_batch, residual=None, capture_output=None, **_):
+    if residual is None:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+    else:
+        hidden_states, residual = self.input_layernorm(hidden_states, residual)
+    hidden_states = _reduce_if_partial(
+        self.self_attn(positions=positions, hidden_states=hidden_states, forward_batch=forward_batch),
+        self.self_attn.o_proj,
+    )
+    hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+    hidden_states = _reduce_if_partial(self.mlp(hidden_states), self.mlp.down_proj)
+    return hidden_states, residual
+
+
+def ministral3_model_forward(self, input_ids, positions, forward_batch, input_embeds=None, pp_proxy_tensors=None):
+    if (pp_proxy_tensors is not None or not self.pp_group.is_first_rank or not self.pp_group.is_last_rank
+            or getattr(self, "layers_to_capture", None)):
+        return self._sglang_forward(input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors)
+    hidden_states = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+    residual = None
+    for i in range(self.start_layer, self.end_layer):
+        hidden_states, residual = self.layers[i](positions, hidden_states, forward_batch, residual=residual)
+    hidden_states, _ = self.norm(hidden_states, residual)
+    return hidden_states
+
+
+def install_plain_decoder() -> None:
+    import os
+
+    if os.environ.get("SPYRE_MINISTRAL3_PLAIN_DECODER", "1") != "1":
+        return
+    try:
+        from sglang.srt.models import ministral3 as m3
+    except ImportError:
+        return
+    if getattr(m3.Ministral3DecoderLayer, "_spyre_plain", False):
+        return
+    m3.Ministral3DecoderLayer._sglang_forward = m3.Ministral3DecoderLayer.forward
+    m3.Ministral3DecoderLayer.forward = ministral3_layer_forward
+    m3.Ministral3DecoderLayer._spyre_plain = True
+    m3.Ministral3Model._sglang_forward = m3.Ministral3Model.forward
+    m3.Ministral3Model.forward = ministral3_model_forward
+    logger.info("Spyre Ministral-3: plain (hidden, residual) decoder loop installed")
