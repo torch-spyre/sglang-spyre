@@ -35,6 +35,11 @@ def main() -> None:
     p.add_argument("--tp-size", type=int, default=4)
     p.add_argument("--max-new-tokens", type=int, default=16)
     p.add_argument("--warmups", type=int, default=1)
+    p.add_argument("--warm-passes", type=int, default=0,
+                   help="before timing ANY item, run every item this many times (the serve policy's cost cache settles and "
+                        "every (width, depth, KV length) shape the timed pass meets is compiled first)")
+    p.add_argument("--max-timed-round-ms", type=float, default=0,
+                   help="fail (rc 3) if any TIMED round takes longer (a compile inside the timed pass); 0 = off")
     p.add_argument("--iterations", type=int, default=1)
     p.add_argument("--context-length", type=int, default=2048)
     p.add_argument("--cases", type=int, default=5, help="first N of the pinned MMLU items")
@@ -148,6 +153,13 @@ def main() -> None:
                 engine.generate(input_ids=ids, sampling_params=dict(sampling, max_new_tokens=8))
                 prewarm.append({"bucket": b, "prompt_tokens": n, "seconds": time.perf_counter() - t0})
                 print(f"[prewarm] prefill bucket {b}: {n} tokens, {prewarm[-1]['seconds']:.1f} s", flush=True)
+        for wp in range(args.warm_passes):
+            t0 = time.perf_counter()
+            for case in cases:
+                engine.generate(input_ids=case["input_ids"],
+                                sampling_params=dict(sampling, max_new_tokens=args.max_new_tokens))
+            print(f"[prewarm] full pass {wp + 1}/{args.warm_passes}: {time.perf_counter() - t0:.1f} s", flush=True)
+        slow_timed = []
         for case in cases:
             ids = case["input_ids"]
             for _ in range(args.warmups):
@@ -164,6 +176,8 @@ def main() -> None:
                 latency.append(time.perf_counter() - t0)
                 walls.append([w0, time.time()])  # SPYRE_OOR_TIMERS joins the scheduler batches on these
             rounds = _rounds(round_log)[len(mark):]
+            if args.max_timed_round_ms:
+                slow_timed += [(case.get("subject"), round(r["ms"])) for r in rounds if r.get("ms", 0) > args.max_timed_round_ms]
             accepts = [a for r in rounds for a in (r.get("accept") or [])]
             row = {k: v for k, v in case.items() if k != "input_ids"} | {
                 "input_tokens": len(ids),
@@ -227,8 +241,13 @@ def main() -> None:
                 if r["prompt_sha256"] in ref]
         record["aggregate"]["matching_texts_vs_reference"] = f"{sum(same)}/{len(same)}"
         record["reference"] = str(args.reference)
+    if args.max_timed_round_ms:
+        record["aggregate"]["timed_rounds_over_limit"] = slow_timed
     args.output.write_text(json.dumps(record, indent=1))
     print(json.dumps(record["aggregate"], indent=1), flush=True)
+    if args.max_timed_round_ms and slow_timed:
+        print(f"TIMED_COMPILE_FAIL: {len(slow_timed)} timed rounds over {args.max_timed_round_ms} ms: {slow_timed}", flush=True)
+        raise SystemExit(3)
 
 
 def _out_tokens(out, cap):

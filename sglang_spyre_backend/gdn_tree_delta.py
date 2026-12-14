@@ -534,7 +534,63 @@ def tree_delta_commit_graph(qkvz, pathsel, lastsel, convsel, d_hi, d_lo, k_hi, k
     return _commit_outputs(x_ext, convsel, roots, dp, kp, coef, gam, eye_v, nreq)
 
 
-def _commit_terms(qkvz, pathsel, lastsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo, eye_v, roots, nreq, hk, hv, dk, dv):
+def tree_delta_commit_chunk_graph(qkvz, pathsel, lastsel, basesel, convsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo,
+                                  eye_v, roots, nreq: int, depth: int, hk: int, hv: int, dk: int, dv: int):
+    """One CHUNK of an accepted path (``SPYRE_GDN_DELTA_COMMIT_CHUNK``): ``roots`` hold the committed state at the
+    chunk's base row ``a`` (``basesel``; zero = the tree root), the chunk's rows ``j`` (``pathsel``, ``depth`` = the
+    chunk size) end at ``l`` (``lastsel``): ``S_l = exp(g_l - g_a) S_a + sum_j exp(g_l - g_j) d_j k_j^T``. The
+    scratch ``d``/``g`` are relative to the tree root (the verify's), so the chunks telescope to
+    :func:`tree_delta_commit_graph` of the whole path (up to one hi/lo rounding of the state per chunk boundary, as
+    the node path rounds per row)."""
+    x_ext, dp, kp, coef, gam = _commit_terms(qkvz, pathsel, lastsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo, eye_v,
+                                             roots, nreq, hk, hv, dk, dv, basesel=basesel)
+    return _commit_outputs(x_ext, convsel, roots, dp, kp, coef, gam, eye_v, nreq)
+
+
+def commit_chunk() -> int:
+    """``SPYRE_GDN_DELTA_COMMIT_CHUNK`` = c in {1, 2, 4} (default 0 = off): an accepted path longer than c commits as
+    ceil(len / c) launches of the depth-c chunk graph (:func:`tree_delta_commit_chunk_graph`) instead of one
+    depth-8 / depth-16 commit graph (pf3 57f6bd95 lowers delta:c1x16d8sV3 wrong in serving; G3 fold d1 passes)."""
+    c = int(os.environ.get("SPYRE_GDN_DELTA_COMMIT_CHUNK", "0") or 0)
+    if c not in (0, 1, 2, 4):
+        raise ValueError(f"SPYRE_GDN_DELTA_COMMIT_CHUNK={c}: expected 0, 1, 2 or 4")
+    return c
+
+
+def make_commit_chunk_plans(plan: "DeltaPlan", steps, chunk: int, dtype=torch.float16):
+    """Per chunk ``k``: ``(rows, pathsel [B, c, W, 1, 1], lastsel [B, W, 1, 1], basesel [B, W, 1, 1], convsel)`` and the
+    chunk's last row per request (the reference row of its self-test). A request whose path ended in an earlier chunk
+    keeps its state (no path rows, last = base, conv rows unchanged)."""
+    nreq, w, n = plan.nreq, plan.width, plan.rows
+    paths = [plan.path(b, s) for b, s in enumerate(steps)]
+    out = []
+    for k in range((max(len(p) for p in paths) + chunk - 1) // chunk):
+        pathsel = torch.zeros(nreq, chunk, w, 1, 1, dtype=dtype)
+        lastsel = torch.zeros(nreq, w, 1, 1, dtype=dtype)
+        basesel = torch.zeros(nreq, w, 1, 1, dtype=dtype)
+        convsel = torch.zeros(KM1 * nreq, KM1 * nreq + n, dtype=dtype)
+        last = []
+        for b, path in enumerate(paths):
+            rows = path[k * chunk:(k + 1) * chunk]
+            base = path[k * chunk - 1] if 0 < k * chunk <= len(path) else (path[-1] if k * chunk > len(path) else -1)
+            for d, j in enumerate(rows):
+                pathsel[b, d, j] = 1
+            if base >= 0:
+                basesel[b, base] = 1
+            end = rows[-1] if rows else base
+            if end >= 0:
+                lastsel[b, end] = 1
+            last.append(end)
+            seq = [("c", r) for r in range(KM1)] + [("x", j) for j in rows]
+            for i, (kind, idx) in enumerate(seq[-KM1:]):
+                col = b * KM1 + idx if kind == "c" else KM1 * nreq + b * w + idx
+                convsel[b * KM1 + i, col] = 1
+        out.append((pathsel, lastsel, basesel, convsel, last))
+    return out
+
+
+def _commit_terms(qkvz, pathsel, lastsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo, eye_v, roots, nreq, hk, hv, dk, dv,
+                  basesel=None):
     f32 = torch.float32
     w_ = pathsel.shape[2]
     n = nreq * w_
@@ -560,7 +616,11 @@ def _commit_terms(qkvz, pathsel, lastsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo, ey
     gp = _lane0(pick_path(gr), eye)  # [B, D, HV, 1]
     gl = _lane0((lsel * gr).sum(1), eye)  # [B, HV, 1]
     coef = dev._exp_nonpos(torch.clamp(gl.unsqueeze(1) - gp, max=0.0))  # [B, D, HV, 1]
-    gam = dev._exp_nonpos(gl).unsqueeze(-1)  # [B, HV, 1, 1]
+    if basesel is None:
+        gam = dev._exp_nonpos(gl).unsqueeze(-1)  # [B, HV, 1, 1]
+    else:  # chunked commit: the roots are the state at the base row, so the decay runs from there
+        gb = _lane0((basesel.to(f32) * gr).sum(1), eye)  # [B, HV, 1] (zero one-hot: the tree root, gb = 0)
+        gam = dev._exp_nonpos(torch.clamp(gl - gb, max=0.0)).unsqueeze(-1)
     return x_ext, dp, kp, coef, gam
 
 
@@ -822,6 +882,66 @@ def canon_inputs(qkvz, ba):
     return tuple(out)
 
 
+_DEFAULT_LAYOUT: dict = {}
+_LAYOUT_LOGGED: set = set()
+
+
+def _default_layout(t):
+    """The device layout a fresh ``torch.empty`` (= a host upload) of ``t``'s shape / dtype gets (cached)."""
+    key = (tuple(t.shape), t.dtype, str(t.device))
+    if key not in _DEFAULT_LAYOUT:
+        _DEFAULT_LAYOUT[key] = dev._layout_key(torch.empty(tuple(t.shape), dtype=t.dtype, device=t.device))
+    return _DEFAULT_LAYOUT[key]
+
+
+def canon_commit_mode() -> str:
+    """``SPYRE_GDN_DELTA_CANON_COMMIT``: ``0`` (default) off, ``1`` copy every commit-graph input whose device layout
+    differs from a fresh upload's into a fresh default-layout tensor, ``all`` copy every input.
+
+    Why (2026-12-14, pf3 torch-spyre 57f6bd95): the depth-8 delta commit ``delta:c1x16d8sV3`` lowers wrong in serving
+    (rel 0.48-0.74 vs the card node path, every CP-SAT seed, stock and +ab132e85 alike), while the same graph at the
+    same shapes on freshly UPLOADED inputs passes (probe ``--part dcommit --fold-depth 8``: rel 3e-7), and the CPU
+    eager commit on the canonical copies of the serving inputs matches the node path (the V3 verify's scratch
+    self-test). Serving's commit inputs are V3 verify-graph outputs (scratch, kept qkvz) and store roots, i.e.
+    non-upload device layouts. The copy is exact (same dtype); the commit then compiles for upload layouts."""
+    v = os.environ.get("SPYRE_GDN_DELTA_CANON_COMMIT", "0")
+    return v if v in ("1", "all") else "0"
+
+
+def canon_commit_inputs(tensors, tag=None):
+    """``tensors`` with the non-upload-layout entries (mode ``1``) or all (``all``) replaced by fresh default-layout
+    device copies (:func:`canon_commit_mode`). Host tensors pass through. With ``SPYRE_GDN_DELTA_LAYOUT_LOG=1`` (or
+    canon on) the first call per ``tag`` prints every input's shape / stride / layout and whether it was copied
+    (``GDN_DELTA_COMMIT_LAYOUTS``): the capture of serving's real commit inputs."""
+    mode = canon_commit_mode()
+    log = tag is not None and tag not in _LAYOUT_LOGGED and (
+        mode != "0" or os.environ.get("SPYRE_GDN_DELTA_LAYOUT_LOG", "0") == "1")
+    out, rows = [], []
+    for i, t in enumerate(tensors):
+        if not isinstance(t, torch.Tensor) or t.device.type == "cpu":
+            out.append(t)
+            continue
+        lay = dev._layout_key(t) if (log or mode == "1") else None
+        dflt = _default_layout(t) if (log or mode == "1") else None
+        copy = mode == "all" or (mode == "1" and lay != dflt)
+        if copy:
+            n = torch.empty(tuple(t.shape), dtype=t.dtype, device=t.device)
+            n.copy_(t)  # eager device copy into the upload layout (a compiled copy keeps the input layout, chain8)
+            t = n
+        out.append(t)
+        if log:
+            rows.append({"i": i, "shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", ""),
+                         "stride": list(tensors[i].stride()), "offset": int(tensors[i].storage_offset()),
+                         "contig": bool(tensors[i].is_contiguous()), "layout": repr(lay)[:200],
+                         "upload_layout": lay == dflt, "copied": bool(copy)})
+    if log:
+        import json
+
+        _LAYOUT_LOGGED.add(tag)
+        print("GDN_DELTA_COMMIT_LAYOUTS " + json.dumps({"tag": tag, "mode": mode, "inputs": rows}), flush=True)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # runtime
 # ---------------------------------------------------------------------------
@@ -976,6 +1096,7 @@ class DeltaTreeRunner:
     def _fn(self, store, which, tag):
         eager = self.eager if self.eager is not None else store.device.type == "cpu"
         fn = {"verify": tree_delta_verify3 if split3_enabled() else _VERIFY_KEEP, "commit": tree_delta_commit_graph,
+              "commit_chunk": tree_delta_commit_chunk_graph,
               "deferred": _DEFERRED_KEEP, "fold2": tree_delta_fold3 if split3_enabled() else _FOLD_KEEP,
               "fold2g3": tree_delta_fold3_g3}[which]
         return fn if eager else _compile(fn, tag)
@@ -1067,6 +1188,8 @@ class DeltaTreeRunner:
         return hit
 
     def _commit(self, pend: DeltaPending, steps, full):
+        if commit_chunk() and _device_plan() is None:
+            return self._commit_chunked(pend, steps, full, commit_chunk())
         store, plan = pend.store, pend.plan
         # fold_depth set: one commit graph per width (no per-accept depth buckets compiling mid-run)
         cp, consts = self._commit_plan(pend, steps, self.fold_depth)
@@ -1074,6 +1197,13 @@ class DeltaTreeRunner:
         eye_v = tensors[7]
         flat = [t for rt in pend.roots for t in rt]
         tag = f"c{plan.nreq}x{plan.width}d{cp.depth}s{getattr(pend, 'src', 'V1')}"
+        # canonical-layout commit inputs (canon_commit_mode): its own tag, so it never shares a compiled object or a
+        # seed-map entry with the raw-layout form (the tag depends on the env only: identical on every rank)
+        mode = canon_commit_mode()
+        if mode != "0":
+            tag += "C" if mode == "1" else "Ca"
+        qkvz_in, *rest = canon_commit_inputs([pend.qkvz, *pend.scratch, *flat], tag)
+        scratch_in, flat_in = rest[:len(pend.scratch)], rest[len(pend.scratch):]
         static = (p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim, p.norm_eps)
         ref = None
         if pend.ba is not None:
@@ -1083,7 +1213,7 @@ class DeltaTreeRunner:
 
             ref = spyre_selftest.reference(build, lambda out, refs: _state_pairs(out, refs))
         with ref if ref is not None else contextlib.nullcontext():
-            outs = self._fn(store, "commit", tag)(pend.qkvz, *consts, *pend.scratch, eye_v, flat, plan.nreq,
+            outs = self._fn(store, "commit", tag)(qkvz_in, *consts, *scratch_in, eye_v, flat_in, plan.nreq,
                                                   cp.depth, p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim)
         self.commits += 1
         res = []
@@ -1096,6 +1226,57 @@ class DeltaTreeRunner:
             res.append(tuple(outs[3 * b: 3 * b + 3]) if s >= 0 else pend.roots[b])
         return res
 
+
+    def _commit_chunked(self, pend: DeltaPending, steps, full, chunk: int):
+        """:meth:`_commit` as ceil(path / ``chunk``) launches of the depth-``chunk`` chunk graph, each on the previous
+        chunk's committed state (:func:`tree_delta_commit_chunk_graph`). Each launch's self-test reference is the
+        card node path's state at the chunk's last row. Needs canonical-layout inputs (canon_commit_mode): chunk k>0
+        reads chunk k-1's outputs, whose layouts would otherwise differ from the warm-up's (a guard recompile)."""
+        if canon_commit_mode() == "0":
+            raise RuntimeError("SPYRE_GDN_DELTA_COMMIT_CHUNK needs SPYRE_GDN_DELTA_CANON_COMMIT=1 or all")
+        store, plan = pend.store, pend.plan
+        p, tensors = pend.params
+        eye_v = tensors[7]
+        static = (p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim, p.norm_eps)
+        mode = canon_commit_mode()
+        tag = (f"c{plan.nreq}x{plan.width}d{chunk}k{getattr(pend, 'src', 'V1')}"
+               + ("C" if mode == "1" else "Ca"))
+        key = (store.device, plan.lagsel.dtype, plan.nreq, plan.width, plan.parents, tuple(int(s) for s in steps),
+               "chunk", chunk)
+        hit = self._cplans.get(key)
+        if hit is None:
+            if len(self._cplans) > 512:
+                self._cplans.clear()
+            hit = self._cplans[key] = [
+                (tuple(t.to(store.device) for t in (ps, ls, bs, cs)), last)
+                for ps, ls, bs, cs, last in make_commit_chunk_plans(plan, steps, chunk, plan.lagsel.dtype)]
+        node = {}
+
+        def node_states():
+            if "st" not in node:
+                node["st"] = _node_forest(store, tensors, static, pend.roots, pend.qkvz, pend.ba, plan.parents)[1]
+            return node["st"]
+
+        roots = list(pend.roots)
+        fn = self._fn(store, "commit_chunk", tag)
+        for consts, last in hit:
+            flat = [t for rt in roots for t in rt]
+            qkvz_in, *rest = canon_commit_inputs([pend.qkvz, *pend.scratch, *flat], tag)
+            scratch_in, flat_in = rest[:len(pend.scratch)], rest[len(pend.scratch):]
+            ref = None
+            if pend.ba is not None:
+                def build(last=last, roots_k=roots):
+                    st = node_states()
+                    # a request whose path ended earlier keeps its state: its reference is the current root
+                    return [st[b * plan.width + int(r)] if r >= 0 else roots_k[b] for b, r in enumerate(last)]
+
+                ref = spyre_selftest.reference(build, lambda out, refs: _state_pairs(out, refs))
+            with ref if ref is not None else contextlib.nullcontext():
+                outs = fn(qkvz_in, *consts, *scratch_in, eye_v, flat_in, plan.nreq, chunk, p.num_k_heads,
+                          p.num_v_heads, p.head_k_dim, p.head_v_dim)
+            self.commits += 1
+            roots = [tuple(outs[3 * b: 3 * b + 3]) for b in range(plan.nreq)]
+        return [roots[b] if s >= 0 else pend.roots[b] for b, s in enumerate(full)]
 
     # ------------------------------------------------------------------
     # zero-launch deferred commit (design §6 item 3)
@@ -1318,6 +1499,8 @@ __all__ = [
     "make_delta_plan",
     "runner",
     "tree_delta_commit_graph",
+    "tree_delta_commit_chunk_graph",
+    "make_commit_chunk_plans",
     "compose_fold_lagsel",
     "tree_delta_deferred_graph",
     "tree_delta_fold_graph",
