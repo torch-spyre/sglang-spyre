@@ -161,6 +161,11 @@ def configure_gemma4_moe_layers(layers) -> int:
         )
         moe._spyre_moe = True
         moe._spyre_moe_key = f"moe.{moe.layer_id}"
+        # Built here, outside any trace: with SPYRE_SHARED_LAYER_GRAPHS (reference-typed LayerName) an opaque
+        # object created inside the block graph is a graph break (one per layer per decode step).
+        from sglang_spyre_backend.opaque import LayerName
+
+        moe._spyre_moe_ln = LayerName(moe._spyre_moe_key)
         configured += 1
     if configured:
         logger.info("Spyre: configured %d Gemma-4 MoE layers.", configured)
@@ -188,9 +193,10 @@ def _gemma4_moe_forward(self, hidden_states: torch.Tensor, router_logits: torch.
         from sglang_spyre_backend.moe import spyre_moe_forward_in_graph
 
         return spyre_moe_forward_in_graph(self.experts, hidden_states, router_logits).view(num_tokens, hidden_dim)
-    out = torch.ops.sglang_spyre.moe_forward(
-        hidden_states, router_logits, LayerName(self._spyre_moe_key)
-    )
+    from sglang_spyre_backend.opaque import SHARED_LAYER_GRAPHS
+
+    name = self._spyre_moe_ln if SHARED_LAYER_GRAPHS else LayerName(self._spyre_moe_key)
+    out = torch.ops.sglang_spyre.moe_forward(hidden_states, router_logits, name)
     return out.view(num_tokens, hidden_dim)
 
 
