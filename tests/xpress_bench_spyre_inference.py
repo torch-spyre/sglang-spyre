@@ -21,6 +21,7 @@ def main():
     ap.add_argument("--no-spec", action="store_true")
     ap.add_argument("--new", type=int, default=128)
     ap.add_argument("--tp", type=int, default=1)
+    ap.add_argument("--profile", default=None, help="torch profile (CPU + PrivateUse1) of one timed generate into DIR")
     a = ap.parse_args()
     import torch  # noqa: F401  (autoloads torch_spyre)
     from vllm import LLM, SamplingParams
@@ -30,7 +31,11 @@ def main():
                                        xpress_topc=128)
     llm = LLM(model=TARGET, revision=TREV, tokenizer_revision=TREV, dtype="float16", tensor_parallel_size=a.tp,
               max_model_len=512, max_num_seqs=1, max_num_batched_tokens=64, enable_prefix_caching=False,
-              compilation_config={"compile_sizes": [1, 16, 64]}, speculative_config=spec, disable_log_stats=False)
+              compilation_config={"compile_sizes": [1, 16, 64]}, speculative_config=spec, disable_log_stats=False,
+              **({"profiler_config": {"profiler": "torch", "torch_profiler_dir": a.profile,
+                                      "torch_profiler_activities": ["CPU", "PrivateUse1"],
+                                      "torch_profiler_with_stack": False, "torch_profiler_use_gzip": False}}
+                 if a.profile else {}))
     cases = json.load(open(a.cases))
 
     def gen(ids, n):
@@ -47,6 +52,13 @@ def main():
     for c in cases:  # warmup: every shape this run uses
         gen(c["input_ids"], a.new)
         gen(c["input_ids"], 1)
+    if a.profile:  # one profiled generate of the first case, after the warmup, then stop (no timing rows)
+        llm.start_profile()
+        gen(cases[0]["input_ids"], a.new)
+        llm.stop_profile()
+        print("PROFILED", a.profile, flush=True)
+        llm.llm_engine.engine_core.shutdown()
+        return
     rows = []
     for c in cases:
         t1, _ = gen(c["input_ids"], 1)

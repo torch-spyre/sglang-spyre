@@ -16,11 +16,11 @@ TP=$(echo $CARDS | tr ',' '\n' | wc -l)
 export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=${HF_HOME:-/home/galbloch/} DTLOG_LEVEL=error
 export SPYRE_DEVICES=$CARDS AIU_WORLD_SIZE=$TP
 unset SPYRE_KERNEL_CACHE SPYRE_KERNEL_CACHE_DIR
-EXTRA="--new ${NEW:-128}"; [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"; [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
+EXTRA="--new ${NEW:-128}"; [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"; [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"; [ -n "${PROFILE:-}" ] && [ "$LEG" = si ] && EXTRA="$EXTRA --profile $PROFILE"
 CASES=${CASES:-$SRC/tests/data/xpress_cases.json}
 if [ "$LEG" = si ]; then
   export SPYRE_ATTN_QUERY_BUCKETS=1,16,64 VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-/tmp/xpress-vllm}
-  CMD="$SI/.venv/bin/python $SRC/tests/xpress_bench_spyre_inference.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"
+  CMD="${SIPY:-$SI/.venv/bin/python} $SRC/tests/xpress_bench_spyre_inference.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"
 else
   export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=$SRC SPYRE_DEVICE_LM_HEAD=1 SPYRE_XPRESS_TOPC=${TOPC:-128}
   CMD="$PY $SRC/tests/xpress_bench.py $CASES $OUT/$TAG.json --tp $TP $EXTRA"

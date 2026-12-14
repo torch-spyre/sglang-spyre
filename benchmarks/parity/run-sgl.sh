@@ -30,7 +30,8 @@ QF=/home/galbloch/sgl-tp/QUIET_PF3
 t0=$(date +%s)
 setsid $SCMD > $TAG-server.log 2>&1 < /dev/null &
 SPID=$!
-cleanup() { [ "${QUIET:-0}" = 1 ] && rm -f $QF; kill -TERM -$SPID 2>/dev/null; sleep 5; kill -9 -$SPID 2>/dev/null; pkill -9 -f "sglang::" 2>/dev/null; }
+echo $SPID > $OUT/$TAG.pgid
+cleanup() { [ "${QUIET:-0}" = 1 ] && rm -f $QF; kill -TERM -$SPID 2>/dev/null; sleep 5; kill -9 -$SPID 2>/dev/null; }
 trap cleanup EXIT
 # memory guard: pods have no memory limit, so a runaway host allocation OOMs the node (pf, 2026-12-13)
 ( while kill -0 $SPID 2>/dev/null; do a=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
