@@ -76,9 +76,13 @@ def install() -> None:
         else:
             want = mode.is_decode()
         decode = want and not getattr(self, "is_draft_worker", False)
-        if not spec or not decode or _rank() != 0:
+        # SPYRE_TORCH_PROF_RANKS=all: every TP rank writes its own profile (<dir>/rank<r>), for rank-skew analysis.
+        all_ranks = os.environ.get("SPYRE_TORCH_PROF_RANKS") == "all"
+        if not spec or not decode or (_rank() != 0 and not all_ranks):
             return original(self, forward_batch, *args, **kwargs)
         out, skip, count = spec.rsplit(":", 2)
+        if all_ranks:
+            out = os.path.join(out, f"rank{_rank()}")
         skip, count = int(skip), int(count)
         n = state["n"]
         state["n"] = n + 1
