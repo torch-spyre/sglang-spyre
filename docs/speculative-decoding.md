@@ -87,9 +87,16 @@ limitation for its block verification.
 
 Per round (TP 1): 215 ms, of which the XPress draft (backbone + 6 refine passes + host top-128) is 49 ms.
 
-TP 4 (Qwen3-8B dense, DFLASH + XPress, pf2 2026-12-13): NOT supported yet. The first card run hung inside the
-target's TP 4 warmup, before any draft graph ran, and ended in DMA/compute hardware errors (RAS 0x9b01); per the
-card safety protocol that form is not re-run until the target's dense TP 4 path is debugged on its own.
+TP (pod pf3, torch-spyre 57f6bd95, finish/spec-pf3 = finish/perf + finish/spec + the Qwen3 plain decoder, 2026-12-14):
+
+| TP | spec-free tok/s | DFLASH + XPress tok/s | accept len | token-exact vs own spec-free |
+|---|---|---|---|---|
+| 2 | 14.43 | 39.22 (2.72x) | 4.10 | 6/13 |
+| 4 | 20.32 | 47.79 (2.35x) | 4.00 | 8/13 |
+
+The drafter runs replicated on every rank; its base logits come from the target's on-card head with the TP all-gather
+inside the head graph. (On pod pf2, with its older RPMs, a TP 4 run hung in comms and 4-card collectives are banned
+there.) TP 1 after the Qwen3 plain decoder (pf2): spec-free 7.88, XPress 26.81 tok/s = 0.97x spyre-inference's 27.66.
 
 The DFlash2/STF and EAGLE-4 launchers (`tests/run_dflash_tp4.sh`, `tests/run_eagle4_tp4.sh`) take all four cards: run
 them as `tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh` (with the flags above), never unpinned on a shared pod.
