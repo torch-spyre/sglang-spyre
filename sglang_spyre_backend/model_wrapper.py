@@ -374,6 +374,29 @@ def full_guards(fn):
     return run
 
 
+def resolve_fused_op_dispatch(model) -> int:
+    """Resolve every SGLang ``BaseFusedOp``'s forward dispatch eagerly, before any block is traced.
+
+    SGLang 0.5.23 resolves a fused op's forward (and the process-wide forced backend) lazily on its first call. That
+    first call happens inside the block's dynamo trace, so dynamo traces the resolution itself (environ lookups,
+    the OOT registry dicts, the platform method table) and every block call then re-checks ~150 ID/TYPE guards
+    on it. Resolved up front, the trace only reads the cached bound method, as vLLM's CustomOp binds its forward
+    at init (spyre-inference's blocks carry no such guards). Same method is selected, so this is lossless.
+    """
+    try:
+        from sglang.kernels import fused_op
+    except ImportError:  # older SGLang: no fused-op dispatch layer
+        return 0
+    fused_op.get_fused_op_backend()
+    count = 0
+    for m in model.modules():
+        if isinstance(m, fused_op.BaseFusedOp) and m._forward_method is None:
+            m._forward_method = m._resolve_forward_method()
+            count += 1
+    logger.info("Resolved the forward dispatch of %d fused ops before compiling.", count)
+    return count
+
+
 def compile_blocks(body) -> int:
     """Compile every decoder block in place (upstream ``compile_blocks``).
 
@@ -387,6 +410,7 @@ def compile_blocks(body) -> int:
     """
     import types
 
+    resolved = resolve_fused_op_dispatch(body)
     unique, skip = _env_on("SPYRE_UNIQUE_BLOCKS"), _env_on("SPYRE_GUARD_SKIP")
     seen: set[int] = set()
     count = 0
