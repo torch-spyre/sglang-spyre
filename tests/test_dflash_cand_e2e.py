@@ -32,6 +32,10 @@ FOLD2 = {"SPYRE_GDN_DEVICE": "1", "SPYRE_GDN_TREE_DELTA": "1", "SPYRE_GDN_TREE_D
 FLAGS = {
     "fp8": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64"},
     "sync": {"SPYRE_DFLASH_SYNC_TIMING": "1"},
+    # STF Q01 with FOLD=0 (pf3 2026-12-14: the deferred G3 fold graph lowers wrongly on torch-spyre 57f6bd95): the
+    # delta form with SPLIT3 + DROP_STALE and the fp8 drafter, no deferred commit (SPYRE_GDN_TREE_DELTA_DEFER unset).
+    "q01_nofold": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
+                   "SPYRE_GDN_DROP_STALE_DEFERRED": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0"},
 }
 
 
