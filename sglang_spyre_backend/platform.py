@@ -431,6 +431,11 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
         _install_exact_chunk_fill()
 
+        # Plain-temperature sampling without torch.multinomial (spyre-inference samples on host kernels too).
+        from sglang_spyre_backend import host_sampling as _host_sampling
+
+        _host_sampling.install()
+
         self._spyre_backend_inited = True
 
         # 6. addmm decomposition workaround (torch-spyre issue #1420).
