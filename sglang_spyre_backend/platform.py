@@ -147,6 +147,21 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
             )
             server_args.disable_overlap_schedule = not encoder_overlap
 
+        # spyre-inference's TorchSpyreScheduler (SPYRE_MAX_NUM_PARTIAL_PREFILLS, default 1) lets
+        # one sequence prefill per step: prefill attention runs one kernel per sequence padded to
+        # its own query bucket, so topping a batch up with a short chunk of the next prompt costs
+        # a full-width prefill, and that prompt then misses the prefix its predecessor is still
+        # writing. SGLang's equivalent cap is prefill_max_requests (the continuing chunk counts).
+        # Speculative serving keeps SGLang's admission: its batched verify paths fill the decode batch at once.
+        if not getattr(server_args, "is_embedding", False) and getattr(
+            server_args, "speculative_algorithm", None
+        ) is None and getattr(server_args, "prefill_max_requests", 0) is None:
+            import os
+
+            cap = int(os.environ.get("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1"))
+            if cap > 0:
+                server_args.prefill_max_requests = cap
+
         # The first request traces and compiles every decoder block; raise the
         # watchdog so that warmup does not count as a hung forward.
         if getattr(server_args, "watchdog_timeout", 300) < 3600:
