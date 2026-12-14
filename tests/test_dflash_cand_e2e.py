@@ -41,6 +41,10 @@ FLAGS = {
     "q01_nofold_canon": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
                          "SPYRE_GDN_DROP_STALE_DEFERRED": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0",
                          "SPYRE_GDN_DELTA_CANON_COMMIT": "1"},
+    # + the accepted path committed in depth-4 chunks (the pf3 alternative commit form)
+    "q01_nofold_chunk4": {"SPYRE_DFLASH_FP8": "1", "SPYRE_DFLASH_FP8_ALIGN": "64", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
+                          "SPYRE_GDN_DROP_STALE_DEFERRED": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0",
+                          "SPYRE_GDN_DELTA_CANON_COMMIT": "1", "SPYRE_GDN_DELTA_COMMIT_CHUNK": "4"},
 }
 
 
