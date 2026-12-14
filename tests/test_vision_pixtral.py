@@ -64,3 +64,52 @@ def test_default_budgets_follow_upstream():
     enc = SpyrePixtralVisionEncoder(_config(), dtype=torch.float32)
     # 224 px a side -> (224 / 14 / 2)^2 = 64 tokens; upstream's range is (min(2048, largest), largest)
     assert enc.set_token_budgets(None, 32768) == [64]
+
+
+def test_tp_shards_match_unsharded(towers):
+    """shard_for_tp (upstream's parallel vision linears): two ranks with an all-reduce, run in
+    threads with a barrier sum, give the unsharded tower's output."""
+    import copy
+    import threading
+
+    _, _, enc = towers
+    enc.set_token_budgets([16, 64], 32768)
+    h, w = 112, 84
+    img = torch.zeros(3, 224, 224)
+    img[:, :h, :w] = torch.randn(3, h, w, generator=torch.Generator().manual_seed(7)).half().float()
+    items = [{"image": img, "size": (h, w)}]
+    with torch.inference_mode():
+        want = enc.encode(items)[0].float()
+
+    size, slots, out = 2, {}, {}
+    barrier = threading.Barrier(size)
+
+    def make_reduce(rank):
+        def reduce(x):
+            slots[rank] = x
+            barrier.wait()
+            total = sum(slots[r] for r in range(size))
+            barrier.wait()
+            return total
+        return reduce
+
+    ranks = []
+    for r in range(size):
+        e = copy.deepcopy(enc)
+        e.shard_for_tp(r, size)
+        for block in e.vision_tower.transformer.layers:
+            block._tp_reduce = make_reduce(r)
+            assert block.attention.n_heads == 1
+        ranks.append(e)
+
+    def run(r):
+        with torch.inference_mode():
+            out[r] = ranks[r].encode(items)[0].float()
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for r in range(size):
+        assert float((out[r] - want).norm() / want.norm()) < 1e-5
