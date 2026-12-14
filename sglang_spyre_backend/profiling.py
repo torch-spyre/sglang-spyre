@@ -42,7 +42,11 @@ def write_profile(prof, out: str) -> None:
 def start_profile():
     from torch.profiler import ProfilerActivity, profile
 
-    prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1], record_shapes=True)
+    # SPYRE_TORCH_PROF_STACK=1: Python call stacks on host events (locates the call site of a copy / sync).
+    stack = os.environ.get("SPYRE_TORCH_PROF_STACK") == "1"
+    prof = profile(
+        activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1], record_shapes=True, with_stack=stack
+    )
     prof.__enter__()
     return prof
 
@@ -72,9 +76,13 @@ def install() -> None:
         else:
             want = mode.is_decode()
         decode = want and not getattr(self, "is_draft_worker", False)
-        if not spec or not decode or _rank() != 0:
+        # SPYRE_TORCH_PROF_RANKS=all: every TP rank writes its own profile (<dir>/rank<r>), for rank-skew analysis.
+        all_ranks = os.environ.get("SPYRE_TORCH_PROF_RANKS") == "all"
+        if not spec or not decode or (_rank() != 0 and not all_ranks):
             return original(self, forward_batch, *args, **kwargs)
         out, skip, count = spec.rsplit(":", 2)
+        if all_ranks:
+            out = os.path.join(out, f"rank{_rank()}")
         skip, count = int(skip), int(count)
         n = state["n"]
         state["n"] = n + 1
