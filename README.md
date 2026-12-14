@@ -48,24 +48,54 @@ until the RPMs are updated.
 
 ## Supported models
 
-The backend ports spyre-inference's Spyre implementation of every model
-mechanism its text decoders use. "Validated" means the model was run end to end
-on a Spyre card with this baseline and its greedy output compared with
-spyre-inference/vLLM on the same card; "runs" means the architecture loads
-through the same code paths but was not part of that comparison.
+### Text generation
 
-| Model | spyre-inference registry | SGLang status |
-|---|---|---|
-| `ibm-granite/granite-3.3-8b-instruct` | TP1 and TP4 | Same answer as vLLM on 4/5 MMLU items, the fifth a near-tie the fp32 reference resolves SGLang's way. Latency 1.00x vLLM ([BENCHMARK.md](BENCHMARK.md)). |
-| `google/gemma-4-26B-A4B-it` (text) | TP4 | Covers MoE, sliding-window attention, final-logit soft-capping and heterogeneous head sizes. Same answer as vLLM wherever both answer; latency 0.99x vLLM ([BENCHMARK.md](BENCHMARK.md)). |
-| `google/gemma-3-1b-it` | TP1 | Runs (dense Gemma path with sliding window); not validated in this sync. |
-| `ibm-granite/granite-4.1-8b` | TP4 | Runs (the `GraniteForCausalLM` path validated above); not validated at TP1. |
-| `ibm-granite/granite-4.1-8b-fp8`, `granite-3.3-8b-instruct-FP8` | TP1/TP4 | Not supported: spyre-inference's FP8 linear and FP8 KV cache are not ported. |
+| Model | Tensor parallel |
+|---|---|
+| `ibm-granite/granite-3.3-8b-instruct` | 1, 2, 4 |
+| `ibm-granite/granite-4.1-8b` | 4 |
+| `google/gemma-4-26B-A4B-it` | 1, 2, 4 |
+| `google/gemma-3-1b-it` | 1 |
+| `Qwen/Qwen3-8B` | 1, 2, 4 |
+| `Qwen/Qwen3.8-27B` | 4 |
+
+### Vision (image + text)
+
+| Model | Tensor parallel |
+|---|---|
+| `google/gemma-4-26B-A4B-it` | 1, 2, 4 |
+| `mistralai/Ministral-3-14B-Instruct-2512` | 1, 2, 4 |
+
+### Embedding and reranking
+
+| Model | Task |
+|---|---|
+| `intfloat/multilingual-e5-large` | Embedding |
+| `sentence-transformers/all-roberta-large-v1` | Embedding |
+| `ibm-granite/granite-embedding-125m-english` | Embedding |
+| `ibm-granite/granite-embedding-278m-multilingual` | Embedding |
+| `BAAI/bge-reranker-large` | Reranking |
+| `BAAI/bge-reranker-v2-m3` | Reranking |
+
+### Speculative decoding
+
+| Method | Target / drafter |
+|---|---|
+| DFlash (XPress drafter) | `Qwen/Qwen3-8B` / `UIUC-SSAIL/Qwen3-8B-XPress-b16` |
+| DFlash2 | `Qwen/Qwen3.8-27B` / `z-lab/Qwen3.8-27B-DFlash2` |
+| STF (Spyre tree speculation: DFlash2 drafter, tree verify with delta-GDN) | `Qwen/Qwen3.8-27B` / `z-lab/Qwen3.8-27B-DFlash2` |
+| EAGLE-4 | `Qwen/Qwen3.8-27B` |
+
+### Serving features
+
+- Tensor parallelism (TP 1, 2, 4).
+- RadixAttention prefix caching on the card (128-token pages).
+- Chunked prefill with mixed prefill/decode batches.
 
 The experimental [HF-adapters backend](docs/hf-adapters.md) extends SGLang's
 Transformers wrappers for text generation and embeddings. The unified guide
 covers model preparation, paged and cache-free attention, pooling, setup and
-usage. Its supported scope is separate from the native-model table above.
+usage.
 
 ## What is synchronized
 
