@@ -203,6 +203,9 @@ def install() -> None:
     from sglang_spyre_backend import qwen3_5
 
     qwen3_5.install()
+    from sglang_spyre_backend import qwen3_dense
+
+    qwen3_dense.install()  # one compiled graph per Qwen3 layer (no layer_boundary graph breaks)
     _INSTALLED = True
 
 
