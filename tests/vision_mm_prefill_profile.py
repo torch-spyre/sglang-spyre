@@ -3,7 +3,7 @@
 extend forwards are profiled (SPYRE_TORCH_PROF=<dir>:<skip>:<count>, SPYRE_TORCH_PROF_MODE=extend).
 
 usage: python vision_mm_prefill_profile.py <model> <ref json for the chat prompt> <out dir>
-env:   E2E_TP (2), MM_TEXT_TOKENS (8192)
+env:   E2E_TP (2), MM_TEXT_TOKENS (8192), MMPROF_PORT (30000; distinct per concurrent job)
 """
 
 import json
@@ -38,6 +38,8 @@ def main():
         model_path=model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
         context_length=32768, max_total_tokens=65536, max_running_requests=4, chunked_prefill_size=512,
         disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level=os.environ.get("MMPROF_LOGLEVEL", "warning"),
+        # two engines started together on one pod pick the same default ports and their TP groups cross-connect
+        port=int(os.environ.get("MMPROF_PORT", "30000")),
     )
     from transformers import AutoTokenizer
 
