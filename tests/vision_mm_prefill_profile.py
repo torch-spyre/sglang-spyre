@@ -45,7 +45,7 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(model)
     rng = random.Random(0)
-    filler = tok.decode([rng.randrange(1000, 200000) for _ in range(n_text)])
+    filler = tok.decode([rng.randrange(1000, min(200000, len(tok) - 1)) for _ in range(n_text)])
     prompt = json.load(open(ref_path))["prompt"].replace("Describe this image in one sentence.", filler)
     img = os.path.join(out, "random_2048.png")
     Image.fromarray(np.random.RandomState(0).randint(0, 255, (2048, 2048, 3), dtype=np.uint8)).save(img)
