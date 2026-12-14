@@ -81,3 +81,16 @@ def test_lean_output_off(monkeypatch):
     assert b._lean_host_output(_Head(), dev, fb, 4) is None  # host output: nothing to save
     monkeypatch.setenv("SPYRE_LEAN_BODY_OUTPUT", "0")
     assert b._lean_host_output(_Head(), dev, fb, 4, allow_host=True) is None
+
+
+def test_lean_small_bucket_keeps_full_copy(monkeypatch):
+    """A slice of a small bucket costs more on the card than the full copy, so it falls back (decode still lean)."""
+    monkeypatch.setenv("SPYRE_LEAN_BODY_OUTPUT", "1")
+    b = _BodyBuckets([64], device=torch.device("cpu"))
+    dev = torch.randn(64, 8, dtype=torch.float16)
+    assert b._lean_host_output(_Head(), dev, _fb("EXTEND", [30, 7]), 37, allow_host=True) is None
+    monkeypatch.setenv("SPYRE_LEAN_MIN_ROWS", "32")
+    assert b._lean_host_output(_Head(), dev, _fb("EXTEND", [30, 7]), 37, allow_host=True) is not None
+    monkeypatch.setenv("SPYRE_LEAN_MIN_ROWS", "192")
+    host = b._lean_host_output(_Head(), dev[:4], _fb("DECODE"), 4, allow_host=True)
+    assert host is not None and (host == 0).all()  # decode reads no host rows

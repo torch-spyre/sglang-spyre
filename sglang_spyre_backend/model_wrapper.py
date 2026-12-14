@@ -178,7 +178,9 @@ class _BodyBuckets:
         """``SPYRE_LEAN_BODY_OUTPUT`` (default on): with the device LM head, copy only the rows the logits
         processor reads to the host instead of the whole ``[bucket, H]`` output (a 512-row mixed step moved 4 MB
         D2H, ~7 ms). spyre-inference keeps the final hidden on Spyre (``_SpyreHiddenStates``) and never brings it
-        back. Rows below the first read row stay zero; decode reads none (the head uses the card copy)."""
+        back. Rows below the first read row stay zero; decode reads none (the head uses the card copy).
+        A sliced D2H costs ~1.5 ms flat on the card (probe: 4 of 512 rows 1.45 ms vs full 5.33 ms, but 4 of 37
+        rows 1.76 ms vs full 0.57 ms), so buckets below ``SPYRE_LEAN_MIN_ROWS`` (192) keep the full copy."""
         if (
             head is None
             or n is None
@@ -192,6 +194,8 @@ class _BodyBuckets:
         r0 = _lean_rows_needed(forward_batch, n)
         if r0 is None or not 0 <= r0 <= n:
             return None
+        if r0 < n and out.shape[0] < int(os.environ.get("SPYRE_LEAN_MIN_ROWS", "192")):
+            return None  # a small bucket's full copy is cheaper than a slice
         host = torch.zeros(n, out.shape[1], dtype=out.dtype)
         if not head._eligible(host):
             return None
