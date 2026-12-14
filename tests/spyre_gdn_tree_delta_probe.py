@@ -500,7 +500,10 @@ def card_dcommit(args, device):
     node_verify(node_ref, w, slots, q_rt, ba_rt, plist, cp_rt, sp_rt)
     st_node = node_states(node_ref)
     dref = dev.DeviceGDNStates("cpu")
-    delta_verify(dl.DeltaTreeRunner(eager=True), dref, w, slots, q_rt, ba_rt, plist, cp_rt, sp_rt)
+    eager_run = dl.DeltaTreeRunner(eager=True)
+    if args.fold_depth:  # --fold-depth D: one commit graph at depth bucket D (serving's fixed fold_depth; d8 = c1x16d8)
+        eager_run.fold_depth = args.fold_depth
+    delta_verify(eager_run, dref, w, slots, q_rt, ba_rt, plist, cp_rt, sp_rt)
     pref = delta_pending(dref)
     # The scratch crosses the host -> card boundary here (in serving it never does: verify graph output). Upload it
     # DL16-exact (re-split for DL16) and take the reference from the round trip of what was uploaded: a plain
@@ -516,6 +519,8 @@ def card_dcommit(args, device):
     mark(f"dcommit: references done n={n} B={nreq} steps={steps}")
     store = dev.DeviceGDNStates(device)
     run = dl.DeltaTreeRunner()
+    if args.fold_depth:
+        run.fold_depth = args.fold_depth
     p, tensors = store.layer_params(0, w["params"])
     roots = [store.load(0, s, conv_pool, ssm_pool) for s in slots]
     plan, _ = run._plan(store, plist, n, torch.float16)
