@@ -198,6 +198,8 @@ class _BodyBuckets:
         if r0 < n:
             host[r0:n] = out[r0:n].to(CPU)
         self.lean_steps += 1
+        if self.lean_steps == 1 or self.lean_steps % 1000 == 0:
+            logger.info("lean body output: %d forwards copied only the rows the logits read", self.lean_steps)
         return host
 
     def post(self, module, args, kwargs, out):
