@@ -53,6 +53,7 @@ def main():
         model_path=model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
         context_length=CTX, max_total_tokens=2 * CTX, max_running_requests=1, chunked_prefill_size=512,
         disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level="warning",
+        port=int(os.environ.get("E2E_PORT", "30000")),  # distinct per concurrent engine on one pod
     )
     print(f"engine up {time.time()-t0:.0f}s", flush=True)
 
