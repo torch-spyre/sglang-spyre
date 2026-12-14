@@ -6,9 +6,15 @@ import torch
 
 pytest.importorskip("torch_spyre")
 import torch_spyre  # noqa: E402,F401  (registers the spyre ops for_each_tile's markers use)
+from sglang_spyre_backend.attn_select import torch_spyre_runs_port  # noqa: E402
 from sglang_spyre_backend.moe import SpyreMoERecipe, _moe_persistent_in_graph  # noqa: E402
 
+# On older torch-spyre (cab4721, dev505) an eager for_each_tile compiles through the device and starts
+# the Spyre runtime; the grouped loop is only enabled from dev765 on (models._moe_in_graph) anyway.
+needs_port_stack = pytest.mark.skipif(not torch_spyre_runs_port(), reason="needs torch-spyre >= 57f6bd95")
 
+
+@needs_port_stack
 @pytest.mark.parametrize("group", [2, 4])
 def test_grouped_loop_matches_one_per_trip(group):
     from torch_spyre._inductor import config as spyre_config

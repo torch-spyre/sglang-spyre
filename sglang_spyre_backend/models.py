@@ -181,7 +181,7 @@ def _gemma4_moe_forward(self, hidden_states: torch.Tensor, router_logits: torch.
     if (
         torch.compiler.is_compiling()
         and num_tokens % self.experts.spyre_moe_stick == 0
-        and os.environ.get("SPYRE_MOE_IN_GRAPH", "1") == "1"
+        and _moe_in_graph()
     ):
         # spyre-inference SpyreMoERunner / apply_monolithic: a stick-aligned batch traces the
         # experts into the block graph (grouped loop, #1630/#1632); other batches stay opaque (#1175).
@@ -214,6 +214,24 @@ def _gemma4_next_stream_one_allreduce(self, hidden_states, residual, per_layer_i
     hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
     hidden_states = self.post_feedforward_layernorm(hidden_states) + residual
     return hidden_states * self.layer_scalar
+
+
+_MOE_IN_GRAPH: list = []
+
+
+def _moe_in_graph() -> bool:
+    """``SPYRE_MOE_IN_GRAPH`` = 1 | 0 | auto (default): auto traces stick-aligned MoE batches into the
+    block graph only on torch-spyre >= 57f6bd95 (dev765, the pf/pf3 stack), which carries
+    torch-spyre#6270 (LX accumulators); without it upstream measured the grouped loop 0.72x."""
+    if not _MOE_IN_GRAPH:
+        v = os.environ.get("SPYRE_MOE_IN_GRAPH", "auto")
+        if v == "auto":
+            from sglang_spyre_backend.attn_select import torch_spyre_runs_port
+
+            _MOE_IN_GRAPH.append(bool(torch_spyre_runs_port()))
+        else:
+            _MOE_IN_GRAPH.append(v == "1")
+    return _MOE_IN_GRAPH[0]
 
 
 _ONE_ALLREDUCE: list = []
@@ -359,7 +377,7 @@ def post_load(model: torch.nn.Module) -> None:
                 "moved it; update configure_gemma4_moe_layers."
             )
         _one_allreduce_applies()  # decide before the blocks are traced
-        if os.environ.get("SPYRE_MOE_IN_GRAPH", "1") == "1":
+        if _moe_in_graph():
             # The in-graph expert loop is a for_each_tile scan whose while_loop lowering reads the
             # loop index with .item(); the block graphs compile without fullgraph, which then needs
             # capture_scalar_outputs (spyre-inference model_wrapper.py embed_multimodal, same reason).
