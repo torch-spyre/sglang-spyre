@@ -51,6 +51,36 @@ def _numa_core_split(ranks: int, sysfs: str = "/sys/devices/system") -> str | No
     return "|".join(slices)
 
 
+def _install_exact_chunk_fill() -> None:
+    """Charge the chunked-prefill budget in exact tokens, as vLLM's scheduler does (SGLANG_SPYRE_EXACT_CHUNK_FILL,
+    default on).
+
+    vLLM's --max-num-batched-tokens is one budget for the whole step: a chunk takes 512 minus the running decode
+    tokens, at any token boundary (spyre-inference 3e880fc serves the parity recipe this way). SGLang's PrefillAdder
+    instead floors a chunk to a whole page: with --enable-mixed-chunk and 3 running decodes the 509-token budget
+    becomes a 384-token chunk at page 128 (71 of the cics_like trace's mixed steps), so a long prompt takes more,
+    smaller steps. SGLang's own exact-fill mode (SGLANG_EXACT_CHUNK_FILL, PrefillAdder.exact_chunk_fill) is that
+    accounting; upstream gates it to gfx95 only, so enable it here. Radix still matches page-aligned prefixes.
+    """
+    import os
+
+    if os.environ.get("SGLANG_SPYRE_EXACT_CHUNK_FILL", "1") != "1":
+        return
+    try:
+        from sglang.srt.environ import envs
+        from sglang.srt.managers import schedule_policy
+    except ImportError:
+        return
+    if getattr(schedule_policy._use_exact_chunk_fill, "_spyre", False):
+        return
+
+    def _use_exact_chunk_fill() -> bool:
+        return bool(envs.SGLANG_EXACT_CHUNK_FILL.get())
+
+    _use_exact_chunk_fill._spyre = True
+    schedule_policy._use_exact_chunk_fill = _use_exact_chunk_fill
+
+
 class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
     """SGLang SRT platform for IBM Spyre AIU accelerator.
 
@@ -398,6 +428,8 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         from sglang_spyre_backend.distributed import install as _install_distributed
 
         _install_distributed()
+
+        _install_exact_chunk_fill()
 
         self._spyre_backend_inited = True
 
