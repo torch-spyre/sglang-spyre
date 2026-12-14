@@ -3,7 +3,8 @@
 extend forwards are profiled (SPYRE_TORCH_PROF=<dir>:<skip>:<count>, SPYRE_TORCH_PROF_MODE=extend).
 
 usage: python vision_mm_prefill_profile.py <model> <ref json for the chat prompt> <out dir>
-env:   E2E_TP (2), MM_TEXT_TOKENS (8192), MMPROF_PORT (30000; distinct per concurrent job)
+env:   E2E_TP (2), MM_TEXT_TOKENS (8192), MMPROF_PORT (30000; distinct per concurrent job),
+       MMPROF_FRESH_IMAGES=1 (a new image per request)
 """
 
 import json
@@ -54,6 +55,11 @@ def main():
 
     spy = None
     for rep in range(int(os.environ.get("MMPROF_REPS", "2"))):
+        if os.environ.get("MMPROF_FRESH_IMAGES") == "1" and rep:
+            # a new image per request, as in the random-mm serve recipe (the same image hits SGLang's mm cache
+            # and skips the vision tower)
+            img = os.path.join(out, f"random_2048_{rep}.png")
+            Image.fromarray(np.random.RandomState(rep).randint(0, 255, (2048, 2048, 3), dtype=np.uint8)).save(img)
         if rep == 1 and os.environ.get("MMPROF_PYSPY"):
             # sample the TP0 scheduler for the whole warm request (where the non-forward time goes)
             pid = subprocess.run(["pgrep", "-f", "sglang::scheduler_TP0"], capture_output=True, text=True).stdout.split()
