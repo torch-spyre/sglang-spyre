@@ -15,7 +15,7 @@ ministral3 = pytest.importorskip("sglang.srt.models.ministral3")
 
 
 def _fake_attention(beta):
-    torch.manual_seed(0)
+    g = torch.Generator().manual_seed(0)  # not torch.manual_seed: it would start the Spyre runtime
     heads, kv_heads, head_dim, hidden = 4, 2, 128, 256
     rope_params = {"beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": beta,
                    "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
@@ -24,6 +24,9 @@ def _fake_attention(beta):
                       rope_scaling=rope_params, is_neox_style=True)
     qkv = torch.nn.Linear(hidden, (heads + 2 * kv_heads) * head_dim, bias=False)
     o = torch.nn.Linear(heads * head_dim, hidden, bias=False)
+    with torch.no_grad():
+        for lin in (qkv, o):
+            lin.weight.copy_(torch.randn(lin.weight.shape, generator=g) * lin.weight.shape[1] ** -0.5)
     seen = {}
 
     def attn(q, k, v, fb):
@@ -41,7 +44,7 @@ def test_scale_before_rope_matches_sglang():
     mistral._register_op()
     self, seen, hidden = _fake_attention(0.1)
     positions = torch.tensor([0, 5, 16383, 16384, 40000, 100000, 200000])
-    x = torch.randn(positions.shape[0], hidden)
+    x = torch.randn(positions.shape[0], hidden, generator=torch.Generator().manual_seed(1))
     with torch.inference_mode():
         orig = getattr(ministral3.Ministral3Attention, "_sglang_forward", ministral3.Ministral3Attention.forward)
         want = orig(self, positions, x, None)

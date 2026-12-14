@@ -47,22 +47,22 @@ def _image(hp, wp, seed):
 
 @pytest.fixture(scope="module")
 def towers():
-    torch.manual_seed(0)
+    g = torch.Generator().manual_seed(0)  # not torch.manual_seed: with torch_spyre loaded it starts the runtime
     cfg = _config()
     ref = modeling_gemma4.Gemma4VisionModel(cfg.vision_config).float().eval()
     with torch.no_grad():
         for p in ref.parameters():
-            p.normal_(0, 0.05)
-        ref.std_bias.normal_(0, 0.1)
-        ref.std_scale.uniform_(0.5, 1.5)
+            p.normal_(0, 0.05, generator=g)
+        ref.std_bias.normal_(0, 0.1, generator=g)
+        ref.std_scale.uniform_(0.5, 1.5, generator=g)
         for layer in ref.encoder.layers:  # norms around 1, as trained ones are
             for name in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                          "post_feedforward_layernorm"):
-                getattr(layer, name).weight.uniform_(0.5, 1.5)
-            layer.self_attn.q_norm.weight.uniform_(0.5, 1.5)
-            layer.self_attn.k_norm.weight.uniform_(0.5, 1.5)
+                getattr(layer, name).weight.uniform_(0.5, 1.5, generator=g)
+            layer.self_attn.q_norm.weight.uniform_(0.5, 1.5, generator=g)
+            layer.self_attn.k_norm.weight.uniform_(0.5, 1.5, generator=g)
     emb = modeling_gemma4.Gemma4MultimodalEmbedder(cfg.vision_config, cfg.text_config).float().eval()
-    torch.nn.init.normal_(emb.embedding_projection.weight, 0, 0.05)
+    torch.nn.init.normal_(emb.embedding_projection.weight, 0, 0.05, generator=g)
     enc = SpyreGemma4VisionEncoder(cfg, dtype=torch.float32).eval()
     weights = [(f"vision_tower.{k}", v) for k, v in ref.state_dict().items()]
     weights += [(f"embed_vision.{k}", v) for k, v in emb.state_dict().items()]

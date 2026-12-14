@@ -24,7 +24,7 @@ def _config():
 
 @pytest.fixture(scope="module")
 def towers():
-    torch.manual_seed(0)
+    g = torch.Generator().manual_seed(0)  # not torch.manual_seed: with torch_spyre loaded it starts the runtime
     cfg = _config()
     cfg.vision_config._attn_implementation = "eager"
     ref = modeling_pixtral.PixtralVisionModel(cfg.vision_config).float().eval()
@@ -33,9 +33,9 @@ def towers():
         for m in (ref, proj):
             for name, p in m.named_parameters():
                 if "norm" in name:
-                    p.uniform_(0.5, 1.5)
+                    p.uniform_(0.5, 1.5, generator=g)
                 else:
-                    p.normal_(0, 0.05)
+                    p.normal_(0, 0.05, generator=g)
     enc = SpyrePixtralVisionEncoder(cfg, dtype=torch.float32).eval()
     weights = [(f"vision_tower.{k}", v) for k, v in ref.state_dict().items()]
     weights += [(f"multi_modal_projector.{k}", v) for k, v in proj.state_dict().items()]
@@ -51,7 +51,7 @@ def test_port_matches_hf(towers, hw):
     enc.set_token_budgets([16, 64], 32768)
     h, w = hw
     img = torch.zeros(3, 224, 224)
-    img[:, :h, :w] = torch.randn(3, h, w).half().float()
+    img[:, :h, :w] = torch.randn(3, h, w, generator=torch.Generator().manual_seed(h * w)).half().float()
     with torch.inference_mode():
         want = proj(ref(pixel_values=img[None, :, :h, :w], image_sizes=[(h, w)]).last_hidden_state.squeeze(0),
                     [(h, w)]).float()

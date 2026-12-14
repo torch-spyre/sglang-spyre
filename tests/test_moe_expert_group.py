@@ -13,9 +13,11 @@ from sglang_spyre_backend.moe import SpyreMoERecipe, _moe_persistent_in_graph  #
 def test_grouped_loop_matches_one_per_trip(group):
     from torch_spyre._inductor import config as spyre_config
 
-    torch.manual_seed(0)
+    # A host Generator, not torch.manual_seed: with torch_spyre imported, manual_seed also seeds the
+    # Spyre device and starts its runtime (the CPU suite's card guard refuses that).
+    g = torch.Generator().manual_seed(0)
     t, h, m, e = 256, 16, 24, 8
-    f64 = dict(dtype=torch.float64)
+    f64 = dict(dtype=torch.float64, generator=g)
     x = torch.randn(t, h, **f64)
     route = torch.rand(t, e, 1, **f64)
     gate, up, down = torch.randn(e, h, m, **f64), torch.randn(e, h, m, **f64), torch.randn(e, m, h, **f64)
