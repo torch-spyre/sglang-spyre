@@ -16,9 +16,9 @@ mkdir -p $OUT $W/logs
 ncards=$(echo $CARDS | tr ',' '\n' | grep -c .); [ "$ncards" = "$TP" ] || { echo "CARDS must name $TP cards"; exit 2; }
 export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/home/galbloch/ DTLOG_LEVEL=info
 export SPYRE_DEVICES=$CARDS SPYRE_REQUIRE_PINNED_CARDS=1 AIU_WORLD_SIZE=$TP
-export SPYRE_COMMS_SESSION_DIR=ibm.spyrecomms.$(id -u).radixvision$$cards${CARDS//,/-}
+export SPYRE_COMMS_SESSION_DIR=ibm.spyrecomms.$(id -u).rv$$  # short: spyre-comms puts unix sockets under $TMPDIR/<session>/wireup (88-byte budget)
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0 SGLANG_SPYRE_VISION=1 PYTHONPATH=$SRC:$PYTHONPATH
-export TMPDIR=/tmp/fin-radix-vision-$$; mkdir -p $TMPDIR
+export TMPDIR=/tmp/rv$$; mkdir -p $TMPDIR
 unset SPYRE_KERNEL_CACHE SPYRE_GUARD_SKIP
 case $RADIX in on) RFLAG="";; off) RFLAG="--disable-radix-cache";; *) echo "on|off"; exit 2;; esac
 SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 8192 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 $RFLAG --enable-cache-report --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level info --skip-server-warmup ${EXTRA_SERVER---enable-mixed-chunk}"
