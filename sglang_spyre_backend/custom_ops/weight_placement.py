@@ -220,12 +220,9 @@ def vocab_parallel_tied_shard(model, lm_head, world: int | None = None, rank: in
     ):
         return None
     if world is None or rank is None:
-        from sglang.srt.distributed import (
-            get_tensor_model_parallel_rank,
-            get_tensor_model_parallel_world_size,
-        )
+        from sglang.srt.runtime_context import get_parallel  # SGLang 0.5.23 (no get_tensor_model_parallel_*)
 
-        world, rank = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
+        world, rank = int(get_parallel().tp_size), int(get_parallel().tp_rank)
     if world <= 1:
         return None
     weight = lm_head.weight.data

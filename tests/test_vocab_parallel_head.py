@@ -94,3 +94,18 @@ def test_no_shard_when_not_applicable(monkeypatch):
     monkeypatch.setenv("SPYRE_VOCAB_PARALLEL_HEAD", "0")
     assert wp.vocab_parallel_tied_shard(_model(), emb, world=4, rank=0) is None
     assert not hasattr(emb, "num_embeddings_per_partition")
+
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_rank_from_sglang_parallel_context(rank):
+    """The serving path passes no world/rank: they come from SGLang 0.5.23's runtime context (the old
+    ``sglang.srt.distributed.get_tensor_model_parallel_*`` imports do not exist there and killed the v2 server)."""
+    from sglang.srt import runtime_context
+
+    full, _, shards = _heads(300, 16, 4)
+    emb = torch.nn.Embedding(300, 16)
+    emb.weight.data.copy_(full)
+    with runtime_context.get_parallel().override(tp_size=4, tp_rank=rank):
+        got = wp.vocab_parallel_tied_shard(_model(), emb)
+    assert got is not None and torch.equal(got, shards[rank])
