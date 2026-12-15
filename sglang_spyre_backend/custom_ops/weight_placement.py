@@ -78,8 +78,10 @@ class SpyreLMHead:
     def embedding(self, layer, input_):
         return self.original.embedding(layer, input_)
 
-    def process_weights_after_loading(self, layer):
-        weight = layer.weight.data.to(device="cpu", dtype=_DTYPE)
+    def process_weights_after_loading(self, layer, weight=None):
+        # ``weight``: the rows this rank projects when they are not ``layer.weight`` (a replicated tied
+        # head made vocab-parallel, :func:`vocab_parallel_tied_shard`).
+        weight = (layer.weight.data if weight is None else weight).to(device="cpu", dtype=_DTYPE)
         self.method.build_weight_t(layer, weight)
         if self.fp8:
             from sglang_spyre_backend.custom_ops import fp8_linear
@@ -168,7 +170,8 @@ def move_model_to_spyre(model: nn.Module) -> None:
         head_method = SpyreLMHead(
             getattr(lm_head, "quant_method", None), fp8=fp8_linear.lm_head_enabled() and not tied
         )
-        head_method.process_weights_after_loading(lm_head)
+        shard = vocab_parallel_tied_shard(model, lm_head) if tied else None
+        head_method.process_weights_after_loading(lm_head, weight=shard)
         lm_head.quant_method = head_method
 
     logger.info(
@@ -185,6 +188,60 @@ def move_model_to_spyre(model: nn.Module) -> None:
         install_device_lm_head(model)
     if _env_on("SPYRE_DEVICE_EMBED"):
         install_device_embedding(model)
+
+
+def _pad_vocab(vocab: int, pad_to: int = 64) -> int:
+    return -(-vocab // pad_to) * pad_to
+
+
+def vocab_parallel_tied_shard(model, lm_head, world: int | None = None, rank: int | None = None):
+    """This rank's rows of a REPLICATED tied head, or None to keep projecting the whole vocab.
+
+    SGLang 0.5.23's Gemma-3/4 tie ``lm_head`` to ``embed_tokens``, a plain replicated ``nn.Embedding``
+    (``Gemma3TextScaledWordEmbedding``), so at TP > 1 every rank projects all 262k columns and the logits
+    processor all-gathers ``world`` full copies on the host before slicing one off. vLLM's Gemma-4 head is a
+    ``VocabParallelEmbedding`` (spyre-inference ``SpyreParallelLMHead``): each rank projects
+    ``pad64(vocab) / world`` columns and the gather assembles the vocab. This gives the tied head that layout:
+    ``padded_weight_t`` holds rank ``r``'s rows ``[r * shard, (r + 1) * shard)`` (zeros past the vocab, sliced
+    off by the logits processor's ``[:, :vocab_size]``), and the head carries ``tp_size`` /
+    ``num_embeddings_per_partition`` / ``org_vocab_size`` so :class:`DeviceLMHead` serves it with its on-card
+    gather. The host fallback (``SpyreLMHead.apply`` + SGLang's all-gather) gives the same layout. The
+    embedding itself (``weight``, the host gather) is untouched. ``SPYRE_VOCAB_PARALLEL_HEAD=0`` opts out."""
+    if os.environ.get("SPYRE_VOCAB_PARALLEL_HEAD", "1") != "1":
+        return None
+    if hasattr(lm_head, "num_embeddings_per_partition") or getattr(lm_head, "weight", None) is None:
+        return None  # already vocab-parallel (SGLang's VocabParallelEmbedding / ParallelLMHead)
+    lp = getattr(model, "logits_processor", None)
+    if (
+        lp is None
+        or not getattr(lp, "do_tensor_parallel_all_gather", False)
+        or getattr(lp, "use_attn_tp_group", False)
+        or getattr(lp, "do_tensor_parallel_all_gather_dp_attn", False)
+    ):
+        return None
+    if world is None or rank is None:
+        from sglang.srt.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        world, rank = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
+    if world <= 1:
+        return None
+    weight = lm_head.weight.data
+    vocab = int(weight.shape[0])
+    shard = -(-_pad_vocab(vocab) // world)
+    lo, hi = rank * shard, min((rank + 1) * shard, vocab)
+    rows = weight[lo:hi].to(device="cpu")
+    if rows.shape[0] < shard:
+        rows = torch.nn.functional.pad(rows, (0, 0, 0, shard - rows.shape[0]))
+    lm_head.tp_size = world
+    lm_head.num_embeddings_per_partition = shard
+    lm_head.org_vocab_size = vocab
+    lm_head.num_added_embeddings = 0
+    logger.info("Spyre LM head: replicated tied head made vocab-parallel (TP %d, rank %d, rows %d..%d of %d)",
+                world, rank, lo, lo + shard, vocab)
+    return rows
 
 
 def _env_on(name: str, default: str = "0") -> bool:
@@ -578,6 +635,7 @@ def install_device_embedding(model, device: torch.device = _SPYRE) -> DeviceEmbe
 
 __all__ = [
     "DeviceEmbedding",
+    "vocab_parallel_tied_shard",
     "DeviceLMHead",
     "SpyreLMHead",
     "install_device_embedding",
