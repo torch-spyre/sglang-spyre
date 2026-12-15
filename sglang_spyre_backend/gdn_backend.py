@@ -595,6 +595,9 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             raise NotImplementedError(
                 "Spyre GDN radix track with the deferred delta commit (SPYRE_GDN_TREE_DELTA_DEFER=1): use FOLD=0"
             )
+        if tslots is not None and os.environ.get("SPYRE_STF_RESIDENT", "0") == "1":
+            # STF-R commits read the accepted path's selectors from the card and ignore the host step
+            raise NotImplementedError("Spyre GDN radix track with SPYRE_STF_RESIDENT=1")
         if gdn_delta_deferred():
             from sglang_spyre_backend import gdn_tree_delta
 
@@ -931,6 +934,33 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         return self._forward(layer, mixed_qkv, a, b)
 
 
+def _install_unpinned_track_mask() -> None:
+    """``ScheduleBatch.prepare_for_decode`` stages the radix track mask with ``pin_memory()``: under torch_spyre
+    that starts the runtime on card 0 whatever the process's own card (a card-free test tried /dev/vfio/123 held
+    by another job, 2026-12-15). The platform has no pinned memory (``is_pin_memory_available() -> False``), so
+    the call runs with ``Tensor.pin_memory`` as the identity on host tensors."""
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    original = ScheduleBatch.prepare_for_decode
+    if getattr(original, "_spyre_unpinned", False):
+        return
+
+    def _no_pin(t, *a, **k):
+        return t
+
+    def prepare_for_decode(self, *args, **kwargs):
+        pin = torch.Tensor.pin_memory
+        torch.Tensor.pin_memory = _no_pin
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            torch.Tensor.pin_memory = pin
+
+    prepare_for_decode._spyre_unpinned = True
+    prepare_for_decode._spyre_original = original
+    ScheduleBatch.prepare_for_decode = prepare_for_decode
+
+
 def cow_on_card() -> bool:
     """``SPYRE_GDN_COW_ON_CARD`` (default 1): a radix copy-on-write of a slot whose state is on the card shares the
     card entry (no transfer); ``0``: write it back to the pool first and copy on the host (the pre-radix hook)."""
@@ -1069,6 +1099,7 @@ def install() -> None:
 
     scatter._spyre_original = original
     hybrid_mod.scatter_mamba_states_after_mtp_verify = scatter
+    _install_unpinned_track_mask()
     _INSTALLED = True
     logger.info("Spyre: GDN linear attention runs on the host (SpyreGDNAttnBackend).")
 
