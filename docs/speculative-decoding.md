@@ -64,14 +64,23 @@ planner pick Q01 with the per-round commit (FOLD=0): split3 tree16 + TP_MLP draf
 ```bash
 TREE=16 DELTA=1 FOLD=0 SPYRE_GDN_TREE_DELTA_SPLIT3=1 SPYRE_GDN_DROP_STALE_DEFERRED=1 \
 SPYRE_DFLASH_TP_MLP=1 SPYRE_DFLASH_TP_MLP_COMM=ar SPYRE_DFLASH_FP8=1 SPYRE_DFLASH_FP8_PARTS=mlp,fc \
-BENCH=realistic tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh
+KEPT=/nonexistent CASES=10 WARMUPS=2 BENCH=realistic tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh
+```
+
+Plain DFlash2 (the upstream recipe from the model card: block size 8 = 7 draft tokens per step, chain verify, no
+tree or delta GDN, the published drafter weights) is the same runner with `TREE`, `DELTA`, `FOLD` and the fp8 drafter
+unset (`--draft-tokens 8`); the TP_MLP drafter is kept, because it is parallelization only:
+
+```bash
+SPYRE_DFLASH_TP_MLP=1 SPYRE_DFLASH_TP_MLP_COMM=ar KEPT=/nonexistent CASES=10 WARMUPS=2 BENCH=realistic \
+tests/pinguard.sh 0,1,2,3 bash tests/run_dflash_tp4.sh
 ```
 
 Canonical commit inputs (`SPYRE_GDN_DELTA_CANON_COMMIT`, default `1` = auto; `0` opts out, `all` copies every
-input). On 57f6bd95 the depth-8 delta commit (`delta:c1x16d8sV3`, FOLD=0) and the G3 fold at depth 8/16 (FOLD=1) lower
-wrong when they read the verify graph's outputs directly: the k scratch (`k_hi`, `k_lo`) arrives with element
+input). On 57f6bd95 the depth-8 delta commit (`delta:c1x16d8sV3`, FOLD=0) lowers wrong when it reads the verify
+graph's outputs directly: the k scratch (`k_hi`, `k_lo`) arrives with element
 arrangement `FP32_TO_DL16` (the in-graph fp32 -> hi/lo split), while every other input has the upload layout. In
-auto mode the commit (and folded-commit) inputs whose device layout differs from a fresh upload's are copied into
+auto mode the commit inputs whose device layout differs from a fresh upload's are copied into
 upload-layout tensors first. The copy is exact: 2 eager copies per layer commit, and nothing is copied when the
 layouts already agree. The graphs get their own tags, e.g. `c1x16d8sV3C`. With `=0` the serving self-test FAILs on
 57f6bd95 (rel 0.48-0.74).
@@ -83,17 +92,25 @@ Other switches:
 - `tests/spyre_gdn_tree_delta_probe.py --part dcommit_serving` replays serving's dataflow (card verify -> commit) on
   one card. Its raw-layout arm (`=0`) needs `--allow-known-wrong`.
 
-Results (new pf2 TP4, stock torch-spyre 57f6bd95, 2026-12-14; EAGLE-4 and spec-free on pf3, same image / RPMs /
-venv). Self-tests PASS, 0 ERRR. The lossless gate is `gate.py` (fp16 4-ULP near-tie rule) against the spec-free run;
+Results: Qwen3.8-27B TP4, stock torch-spyre 57f6bd95, pre-warmed (WARMUPS=2), bs 1, greedy, 128 new tokens. STF and
+DFlash2 ran on pod pf2 (2026-12-14/15); EAGLE-4 and spec-free ran on pf3 (same image, RPMs and venv, other cards).
+Every run had its graph self-tests PASS and 0 ERRR. The lossless gate is `gate.py` (fp16 4-ULP near-tie rule) against the spec-free run.
 MMLU has text-only references, so it is checked by prefix and answer letter.
 
-| workload | STF Q01 FOLD=0 (recommended) | STF Q01 FOLD=1 | EAGLE-4 it02-rcanon | spec-free |
+| workload | STF Q01 (recommended) | plain DFlash2 (upstream recipe) | EAGLE-4 it02-rcanon | spec-free |
 |---|---|---|---|---|
-| BENCH=realistic (5 HumanEval + 5 SPEED-Bench, EOS stop, 128 tok) | **14.28** tok/s, accept 5.49, gate PASS 10/10 | 12.72, gate PASS 10/10 | 8.63, gate PASS 10/10 | 7.02 |
-| legacy MMLU (5 items, ignore EOS, 128 tok) | **10.38**, answers 5/5, prefix-exact 4/5 (1 diverges after the answer) | 8.94, 5/5 prefix-exact | 10.05, 5/5 prefix-exact | - |
+| BENCH=realistic (5 HumanEval + 5 SPEED-Bench, EOS stop) | **14.28** tok/s, accept 5.49, gate PASS 10/10 | 13.40, accept 4.56, gate PASS 10/10 | 8.63, accept 5.17, gate PASS 10/10 | 7.02 |
+| legacy MMLU (5 items, ignore EOS) | **10.38**, accept 3.24, answers 5/5, prefix-exact 4/5 (1 diverges after the answer) | 9.85, accept 2.65, answers 5/5, prefix-exact 4/5 (same post-answer divergence) | 10.05, accept 3.06, prefix-exact 5/5 | - |
 
-On realistic, STF FOLD=0 is 1.65x EAGLE-4 and 2.03x spec-free. The deferred fold (FOLD=1) is lossless but slower on
-57f6bd95; the historical 15.51 was FOLD=1 on the older cab4721 stack.
+On realistic, STF is 2.03x spec-free and 1.65x EAGLE-4, but only 1.07x plain DFlash2. The width-16 tree with the
+delta GDN verify accepts more per round (5.49 vs 4.56 tokens). On the card, though, its round costs about the same as the width-8 chain's (median 279 ms = draft 31 + verify 162 +
+commit 85, against 263 ms = draft 31 + verify 219 + 12), so most of the speedup over EAGLE-4 comes from the DFlash2
+drafter itself. On MMLU, STF is 1.05x DFlash2. STF runs the fp8 drafter (mlp, fc) and plain DFlash2 runs the
+published weights, so these ratios include the fp8 drafter's effect.
+With `SPYRE_GDN_DELTA_CANON_COMMIT` unset (the default), STF realistic measured 14.02 with identical
+rounds and accepts (run-to-run noise). The deferred fold (FOLD=1) needs canonical inputs for the folded commit too
+(not on this branch). With them it is lossless on 57f6bd95 but slower (12.72 realistic), so FOLD=0 is recommended
+there. The historical 15.51 was FOLD=1 on the older cab4721 stack.
 
 ## EAGLE-4 harness: Qwen3.8-27B TP 4
 
