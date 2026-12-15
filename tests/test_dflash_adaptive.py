@@ -30,6 +30,11 @@ CH8, T8, T12, T16 = (da.Shape.parse(x) for x in ("chain8", "tree8", "tree12", "t
 CARD = {"chain8": [45.0, 240.0], "tree8": [45.0, 245.0], "tree12": [45.0, 268.0], "tree16": [45.0, 289.0]}
 
 
+
+def _uncanon(tag):
+    """Delta graph tag without the canonical-commit-input suffix (gdn_tree_delta.canon_commit_mode: C / Ca)."""
+    return tag[:-2] if tag.endswith("Ca") else tag[:-1] if tag.endswith("C") else tag
+
 def _policy(fixed=None, **kw):
     return da.ShapePolicy(LADDER, n_max=16, block=8, form="node", seed=kw.pop("seed", 3), fixed=fixed, **kw)
 
@@ -428,7 +433,8 @@ def test_adaptive_delta_is_lossless_and_prewarmed(models, gdn, tmp_path):
     else:
         want = {f"v1x{w}c4" for w in widths}
     # commit tags may carry a self-test suffix (gdn_tree_delta 0da74d8f: c1x8d8sV1 / sG1): match by prefix
-    base = {t if not t.startswith("c1x") else t[: t.index("d8") + 2] for t in stats["tags"]}
+    # and the canonical-input suffix (SPYRE_GDN_DELTA_CANON_COMMIT, default on: ...C / ...Ca)
+    base = {t if not t.startswith("c1x") else t[: t.index("d8") + 2] for t in map(_uncanon, stats["tags"])}
     assert want | {f"c1x{w}d8" for w in widths} <= base, sorted(stats["tags"])
     print(f"[{gdn}] tags {sorted(stats['tags'])}")
 
@@ -637,4 +643,4 @@ def test_adaptive_ngram_model_wide_ladder_is_lossless(models, ladder, tmp_path):
     assert pol.ngram is not None and pol.costs.model is not None
     assert not stats["late"], stats["late"]
     widths = sorted({s.n for s in shapes})
-    assert {f"g1x{w}c4p{p}d8" for w in widths for p in widths} <= stats["tags"]
+    assert {f"g1x{w}c4p{p}d8" for w in widths for p in widths} <= set(map(_uncanon, stats["tags"]))

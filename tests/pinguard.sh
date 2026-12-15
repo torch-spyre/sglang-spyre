@@ -61,7 +61,11 @@ while alive $P; do
     total=$((total + d))
   done
   [ $total -gt $N ] && die "$total vfio device fds for $N locked card(s)"
-  if [ $ok = 0 ] && [ $total -gt 0 ]; then
+  # enable check once EVERY rank holds its device (total = N), or PINGUARD_GRACE s (default 180) after the first one
+  # did: the ranks open their cards seconds apart, and checking at the first fd raced rank startup (2026-12-14 15:24,
+  # pf2 DFlash2 MMLU: "card 3 enable=0" while ranks 0-2 already held theirs; card 3 probed clean afterwards)
+  [ $ok = 0 ] && [ $total -gt 0 ] && [ -z "${FIRST:-}" ] && FIRST=$(date +%s)
+  if [ $ok = 0 ] && [ $total -gt 0 ] && { [ $total -ge $N ] || [ $(( $(date +%s) - FIRST )) -ge ${PINGUARD_GRACE:-180} ]; }; then
     AFTER=""; for c in 0 1 2 3; do AFTER="$AFTER $(en $c)"; done
     for c in ${CARDS//,/ }; do [ "$(en $c)" = 1 ] || die "card $c enable=$(en $c) while this run holds a device"; done
     echo "PINGUARD enable before:$BEFORE after:$AFTER (cards 0-3; locked $CARDS)"
@@ -69,7 +73,7 @@ while alive $P; do
       b=$(echo $BEFORE | cut -d' ' -f$((c+1))); a=$(echo $AFTER | cut -d' ' -f$((c+1)))
       [ "$b" = 0 ] && [ "$a" = 1 ] && echo "PINGUARD WARN: unlocked card $c flipped 0->1 during launch (check its owner)"; done
   fi
-  if [ $ok = 0 ] && [ $total -gt 0 ]; then echo "PINGUARD ok: $total vfio device fd(s), SPYRE_DEVICES=$CARDS (groups$ALLOW)"; ok=1; fi
+  if [ $ok = 0 ] && [ -n "${AFTER:-}" ]; then echo "PINGUARD ok: $total vfio device fd(s), SPYRE_DEVICES=$CARDS (groups$ALLOW)"; ok=1; fi
   sleep 10 & wait $!
 done
 wait $P

@@ -25,9 +25,39 @@ def _inputs():
 
 
 def test_mode_off_is_identity(fake_layouts, monkeypatch):
-    monkeypatch.delenv("SPYRE_GDN_DELTA_CANON_COMMIT", raising=False)
+    """``=0`` is the opt-out: every input passes through untouched."""
+    monkeypatch.setenv("SPYRE_GDN_DELTA_CANON_COMMIT", "0")
     xs = _inputs()
     assert all(a is b for a, b in zip(dl.canon_commit_inputs(xs, "t0"), xs))
+
+
+@pytest.mark.parametrize("val", [None, "", " "])
+def test_default_is_auto(fake_layouts, monkeypatch, val):
+    """Unset / empty = ``1`` (auto): STF works out of the box on 57f6bd95. Only the non-upload-layout inputs (the
+    FP32_TO_DL16-arranged verify scratch in serving) are copied; upload-layout and host inputs pass through."""
+    if val is None:
+        monkeypatch.delenv("SPYRE_GDN_DELTA_CANON_COMMIT", raising=False)
+    else:
+        monkeypatch.setenv("SPYRE_GDN_DELTA_CANON_COMMIT", val)
+    assert dl.canon_commit_mode() == "1"
+    xs = _inputs()
+    out = dl.canon_commit_inputs(xs, None)
+    assert out[1] is xs[1] and out[3] is xs[3]
+    assert out[0] is not xs[0] and out[2] is not xs[2]
+
+
+def test_default_on_with_upload_layouts_is_identity(fake_layouts, monkeypatch):
+    """Auto mode costs nothing when every input already has the upload layout."""
+    monkeypatch.delenv("SPYRE_GDN_DELTA_CANON_COMMIT", raising=False)
+    xs = [torch.empty(4, 16, device="meta"), torch.empty(2, 3, 5, device="meta")]
+    assert all(a is b for a, b in zip(dl.canon_commit_inputs(xs, None), xs))
+
+
+@pytest.mark.parametrize("val", ["2", "on", "true", "off"])
+def test_bad_value_raises(monkeypatch, val):
+    monkeypatch.setenv("SPYRE_GDN_DELTA_CANON_COMMIT", val)
+    with pytest.raises(ValueError):
+        dl.canon_commit_mode()
 
 
 def test_mode_1_copies_only_non_upload_layouts(fake_layouts, monkeypatch, capsys):
