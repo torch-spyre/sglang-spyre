@@ -5,7 +5,7 @@
 #      EXTRA_SERVER (default --enable-mixed-chunk, the vision serve config), W (work dir), SRC (snapshot).
 # Card safety (shared pod): all-or-nothing flock -n of exactly the pinned cards (retry every 3 min),
 # SPYRE_DEVICES + AIU_WORLD_SIZE + own SPYRE_COMMS_SESSION_DIR, sysfs enable checks before/after, every
-# senlib "Opened:" checked against AIU_WORLD_RANK_<card> (group killed on a mismatch), QUIET_PF3 honored.
+# senlib "Opened:" checked against AIU_WORLD_RANK_<card> (group killed on a mismatch), QUIET_PF3 / QUIET_PF2 honored.
 set +u; source /etc/bashrc >/dev/null 2>&1
 RADIX=$1; TP=$2; CARDS=$3; TAG=${4:-run}
 HERE=$(cd $(dirname $0); pwd)
@@ -24,7 +24,7 @@ case $RADIX in on) RFLAG="";; off) RFLAG="--disable-radix-cache";; *) echo "on|o
 SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 8192 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 $RFLAG --enable-cache-report --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level info --skip-server-warmup ${EXTRA_SERVER---enable-mixed-chunk}"
 want=$(for c in ${CARDS//,/ }; do v=AIU_WORLD_RANK_$c; echo ${!v}; done | sort -u | tr '\n' ' ')
 sysfs() { for c in 0 1 2 3; do v=AIU_WORLD_RANK_$c; echo -n "${!v}=$(cat /sys/bus/pci/devices/${!v}/enable) "; done; echo; }
-quiet_wait() { while [ -e /home/galbloch/sgl-tp/QUIET_PF3 ]; do sleep 60; done; }
+quiet_wait() { while [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || [ -e /home/galbloch/sgl-tp/QUIET_PF2 ]; do sleep 60; done; }  # pf, pf2, pf3 share a node
 quiet_wait
 avail=$(free -g | awk '/Mem:/{print $7}'); echo "host avail ${avail} GB"; [ "$avail" -ge 300 ] || { echo "LOW HOST MEMORY, not starting"; exit 4; }
 while :; do  # all-or-nothing, ascending, never block on one lock while holding another

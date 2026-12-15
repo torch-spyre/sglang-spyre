@@ -201,3 +201,19 @@ def test_pad_values_key_the_image_pixels(case):
     c, _ = _prompt(parts)  # first image changed: the keys diverge at its first token
     first = min(i for i, (x, y) in enumerate(zip(a, c)) if x != y)
     assert first == parts[0]
+
+
+def test_llava_wrapper_flush_cache_reaches_the_inner_processor():
+    """POST /flush_cache calls mm_processor.clear_preprocess_cache(); SGLang's Llava wrapper (Ministral-3) has no
+    mm_preprocess_cache of its own, so the patch delegates to ``inner``."""
+    from sglang.srt.multimodal.processors import llava
+
+    from sglang_spyre_backend.vision.mistral3_mm import patch_llava_processor_cache
+
+    patch_llava_processor_cache()
+    patch_llava_processor_cache()  # idempotent
+    calls = []
+    proc = object.__new__(llava.LlavaMultimodalProcessor)
+    proc.inner = types.SimpleNamespace(clear_preprocess_cache=lambda: calls.append(1))
+    proc.clear_preprocess_cache()
+    assert calls == [1]
