@@ -61,6 +61,12 @@ SYSTEM = " ".join(
         )
     ]
 )
+QUESTIONS_ALT = [  # Ministral-3 answers the short questions below with an immediate EOS; these all yield text
+    "Describe the image in one sentence.",
+    "Describe the main subject of the image in one sentence.",
+    "Describe the colors in the image in one sentence.",
+    "Describe the background of the image in one sentence.",
+]
 QUESTIONS = [
     "Describe the image in one sentence.",
     "How many people or animals are visible? Answer briefly.",
@@ -97,7 +103,7 @@ def chat_one(url, model, req, max_tokens, uris):
         ],
     )
     t0 = time.perf_counter()
-    ttft, toks, text, usage = None, [], [], None
+    ttft, toks, text, usage, finish, t_end_ev = None, [], [], None, None, None
     with requests.post(f"{url}/v1/chat/completions", json=body, stream=True, timeout=3600) as r:
         r.raise_for_status()
         for line in r.iter_lines():
@@ -110,6 +116,8 @@ def chat_one(url, model, req, max_tokens, uris):
             if ev.get("usage"):
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
+                if ch.get("finish_reason"):
+                    finish, t_end_ev = ch["finish_reason"], time.perf_counter() - t0
                 delta = (ch.get("delta") or {}).get("content")
                 lp = (ch.get("logprobs") or {}).get("content") or []
                 if (delta or lp) and ttft is None:
@@ -120,10 +128,12 @@ def chat_one(url, model, req, max_tokens, uris):
                     toks.append(dict(token=t["token"], logprob=t["logprob"],
                                      top=[(x["token"], x["logprob"]) for x in t.get("top_logprobs") or []]))
     dt = time.perf_counter() - t0
+    if ttft is None:  # no streamed token (first token was EOS): the first token arrived with the finish event
+        ttft = t_end_ev if t_end_ev is not None else dt
     details = (usage or {}).get("prompt_tokens_details") or {}
     return dict(id=req["id"], text="".join(text), tokens=toks, ttft=ttft, e2e=dt,
                 prompt_tokens=(usage or {}).get("prompt_tokens"), completion_tokens=(usage or {}).get("completion_tokens"),
-                cached_tokens=details.get("cached_tokens"))
+                cached_tokens=details.get("cached_tokens"), finish_reason=finish)
 
 
 def generate_one(url, prompt, img, max_new):
@@ -176,7 +186,10 @@ def main():
     ap.add_argument("--phases", default="e2e,seq,conc")
     ap.add_argument("--max-tokens", type=int, default=48)
     ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--questions", choices=["default", "alt"], default=os.environ.get("RADIX_QUESTIONS", "default"))
     a = ap.parse_args()
+    if a.questions == "alt":
+        QUESTIONS[:] = QUESTIONS_ALT
     uris = {img: _data_uri(img) for img in a.images}
     reqs = build_requests(a.images)
     res = dict(config=vars(a), system_prompt=SYSTEM, questions=QUESTIONS)
@@ -201,7 +214,7 @@ def main():
         for req in reqs:
             r = chat_one(a.url, a.model, req, a.max_tokens, uris)
             rows.append(r)
-            print("seq", json.dumps({k: r[k] for k in ("id", "ttft", "prompt_tokens", "cached_tokens", "text")}), flush=True)
+            print("seq", json.dumps({k: r[k] for k in ("id", "ttft", "prompt_tokens", "cached_tokens", "completion_tokens", "finish_reason", "text")}), flush=True)
         res["seq"] = rows
         res["seq_summary"] = summarize(rows, time.perf_counter() - t0)
         print("seq_summary", json.dumps(res["seq_summary"]), flush=True)
