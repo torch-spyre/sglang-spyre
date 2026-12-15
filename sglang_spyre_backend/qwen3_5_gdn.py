@@ -33,7 +33,7 @@ No sglang or torch_spyre imports: this module is importable card-free.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -373,12 +373,19 @@ def gdn_chunked_prefill(
     scale: Optional[float] = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     return_intermediate_states: bool = False,
+    state_at: Optional[Sequence[int]] = None,
 ):
     """Chunked gated delta rule (``chunk_gated_delta_rule`` / WY form), fp32.
 
     Same arguments and results as :func:`gdn_recurrence`; only the number of
     chunks is a Python loop. Intra-chunk updates are folded with a unit lower
     triangular solve (the UT transform).
+
+    ``state_at``: token offsets (multiples of ``chunk_size``, or ``seq_len``) whose
+    state -- after the first ``offset`` tokens, ``[B, HV, Dv, Dk]`` -- is also
+    returned, as a dict appended to the results. These are the chunk-boundary
+    states the loop carries anyway (FLA's ``h``, which SGLang's mamba radix
+    tracking snapshots), so the outputs are unchanged.
     """
     batch, seq_len, heads, k_dim = query.shape
     v_dim = value.shape[-1]
@@ -425,7 +432,17 @@ def gdn_chunked_prefill(
     inter = None
     if return_intermediate_states:
         inter = torch.empty(batch, heads, n_chunks, c, v_dim, k_dim, dtype=q.dtype, device=q.device)
+    want = set()
+    if state_at is not None:
+        for off in state_at:
+            off = int(off)
+            if not 0 <= off <= seq_len or (off % c and off != seq_len):
+                raise ValueError(f"state_at offset {off}: not a {c}-token chunk boundary of {seq_len} tokens")
+            want.add(off)
+    snaps = {}
     for i in range(n_chunks):
+        if i * c in want:
+            snaps[i * c] = s.transpose(-1, -2).clone()
         v_new = new_values[:, :, i] - k_cumdecay[:, :, i] @ s  # [B, HV, C, V]
         out[:, :, i] = q_decayed[:, :, i] @ s + intra[:, :, i] @ v_new
         if inter is not None:
@@ -437,10 +454,13 @@ def gdn_chunked_prefill(
         s = s * chunk_decay[:, :, i] + k_to_end[:, :, i].transpose(-1, -2) @ v_new
     out = out.reshape(batch, heads, -1, v_dim)[:, :, :seq_len].transpose(1, 2)
     final = s.transpose(-1, -2)
+    for off in want - snaps.keys():  # seq_len (or the padded end): the final state
+        snaps[off] = final.clone()
+    extra = (snaps,) if state_at is not None else ()
     if inter is None:
-        return out, final
+        return (out, final) + extra
     inter = inter.reshape(batch, heads, -1, v_dim, k_dim)[:, :, :seq_len].transpose(1, 2)
-    return out, final, inter
+    return (out, final, inter) + extra
 
 
 # ---------------------------------------------------------------------------

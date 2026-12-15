@@ -43,6 +43,25 @@ logger = logging.getLogger(__name__)
 ENV = "SPYRE_DFLASH"
 
 
+
+def _tree_steps_to_track(batch, prefix_lens, path, device):
+    """SGLang's ``mamba_steps_to_track`` for a bs-1 tree verify (``DFlashWorkerV2._update_target_mamba_state_after_verify``
+    on the chain, here along the accepted tree ``path``): when the committed tokens cross a ``mamba_track_grid``
+    boundary, the tree row whose state covers exactly the tokens up to that boundary, else -1. None: radix off."""
+    if batch.mamba_track_indices is None:
+        return None
+    from sglang.srt.runtime_context import mamba_track_grid
+
+    interval = mamba_track_grid(batch.tree_cache.page_size)
+    pre = int(prefix_lens.reshape(-1)[0])
+    post = pre + len(path)
+    step = -1
+    if pre // interval != post // interval:
+        ith = post // interval * interval - pre - 1
+        if 0 <= ith < len(path):
+            step = int(path[ith])
+    return torch.tensor([step], dtype=torch.int64, device=device)
+
 def enabled() -> bool:
     # On by default: sglang's own DFlash draft runner has no Spyre form, so DFLASH on Spyre is this worker.
     return os.environ.get(ENV, "1") == "1"
@@ -644,7 +663,7 @@ def spyre_dflash_worker_cls():
                 backend.update_mamba_state_after_mtp_verify(
                     last_correct_step_indices=torch.tensor([cur], dtype=torch.int64, device=device),
                     mamba_track_indices=batch.mamba_track_indices,
-                    mamba_steps_to_track=None,
+                    mamba_steps_to_track=_tree_steps_to_track(batch, prefix_lens, path, device),
                     model=self.model_runner.model,
                     req_pool_indices=batch.req_pool_indices[:1],
                 )

@@ -297,6 +297,11 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
     def support_piecewise_cuda_graph(self) -> bool:
         return False
 
+    def support_mamba_cache_extra_buffer(self) -> bool:
+        # SGLang's mamba radix cache (extra_buffer): SpyreGDNAttnBackend writes the track snapshots (host extend /
+        # decode, card decode / prefill / verify commit) and keeps card states coherent across its slot ops.
+        return True
+
     def supports_fp8(self) -> bool:
         # Spyre 1.5 supports FP8 at the hardware level, but the current
         # spyre-inference stack does not yet expose FP8 quantization.
