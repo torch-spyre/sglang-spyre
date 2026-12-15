@@ -111,6 +111,54 @@ class _DraftRunner:
         return SimpleNamespace(logits_output=None, can_run_graph=True)
 
 
+class TapStore:
+    """Host store of the DFlash target taps (the drafter's context-row input, ``[taps * H]`` per token), keyed by
+    the target's KV slot (``req_to_token`` ids): what a radix prefix hit needs to rebuild the drafter's context.
+
+    The Spyre drafter keeps a dense per-request context cache (``SpyreDFlash2Drafter``), not a paged draft KV pool
+    in the target's slot space as upstream's ``DFlashWorkerV2`` (whose aliased pool makes radix hits reuse the
+    draft KV directly). A context row is a function of the token's taps and position only (fc, hidden_norm, K/V
+    projections, k_norm, RoPE at that position), so the taps of the slots a hit reuses reproduce the rows the
+    inserting request wrote. Each slot carries the position it was written at; a read of a slot written at a
+    different position (or never) raises instead of drafting from a wrong context."""
+
+    def __init__(self):
+        self.rows: Optional[torch.Tensor] = None  # [slots, taps * H], the taps' own dtype
+        self.pos: Optional[torch.Tensor] = None  # [slots] int64, -1 = not written
+
+    def _grow(self, need: int, width: int, dtype) -> None:
+        have = 0 if self.rows is None else int(self.rows.shape[0])
+        if self.rows is not None and (int(self.rows.shape[1]) != width or self.rows.dtype != dtype):
+            raise RuntimeError(f"Spyre DFLASH tap store: rows of width {width} {dtype}, store holds "
+                               f"{tuple(self.rows.shape)} {self.rows.dtype}")
+        if need <= have:
+            return
+        size = max(need, 2 * have, 1024)
+        rows = torch.zeros(size, width, dtype=dtype)
+        pos = torch.full((size,), -1, dtype=torch.int64)
+        if have:
+            rows[:have] = self.rows
+            pos[:have] = self.pos
+        self.rows, self.pos = rows, pos
+
+    def put(self, slots: torch.Tensor, rows: torch.Tensor, start: int) -> None:
+        if rows.shape[0] != slots.shape[0]:
+            raise RuntimeError(f"Spyre DFLASH tap store: {rows.shape[0]} rows for {slots.shape[0]} slots")
+        if not slots.numel():
+            return
+        self._grow(int(slots.max()) + 1, int(rows.shape[-1]), rows.dtype)
+        self.rows[slots] = rows.reshape(slots.shape[0], -1)
+        self.pos[slots] = torch.arange(start, start + int(slots.shape[0]), dtype=torch.int64)
+
+    def get(self, slots: torch.Tensor, start: int) -> torch.Tensor:
+        want = torch.arange(start, start + int(slots.shape[0]), dtype=torch.int64)
+        if self.rows is None or int(slots.max()) >= int(self.rows.shape[0]) or not bool((self.pos[slots] == want).all()):
+            bad = -1 if self.rows is None else int(((self.pos[slots.clamp(max=self.pos.shape[0] - 1)] != want)).sum())
+            raise RuntimeError(f"Spyre DFLASH tap store: a radix hit of {slots.shape[0]} tokens reads {bad} slots "
+                               "without this request's taps (written at another position or never)")
+        return self.rows[slots]
+
+
 def spyre_dflash_worker_cls():
     from sglang.srt.speculative import dflash_worker_v2 as up
     from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -235,6 +283,16 @@ def spyre_dflash_worker_cls():
             self._pending: Optional[torch.Tensor] = None  # committed taps not yet in the drafter (host)
             self._req = None  # the request the drafter holds (bs 1)
             self._draft_ms = None
+            # Radix (prefix cache) ON: the drafter's context rows of a cached prefix come from the tap store
+            # (:class:`TapStore`, the target taps keyed by KV slot), as upstream's draft KV pool aliases the
+            # target's slot space (DFlashWorkerV2.alloc_memory_pool) so a prefix hit reuses its draft KV.
+            self.radix = not getattr(server_args, "disable_radix_cache", True)
+            self.tap_store = TapStore() if self.radix else None
+            self._batch = None  # the ScheduleBatch of the running step (the request's req_to_token row)
+            if self.radix and (os.environ.get("SPYRE_STF_RESIDENT", "0") == "1"
+                               or os.environ.get("SPYRE_DFLASH_FOREST", "0") == "1"):
+                raise NotImplementedError("Spyre DFLASH with the radix cache: bs-1 chain / tree worker only "
+                                          "(SPYRE_STF_RESIDENT / SPYRE_DFLASH_FOREST need --disable-radix-cache)")
 
             self._draft_worker = None
             self.draft_model_runner = _DraftRunner(self)
@@ -312,6 +370,7 @@ def spyre_dflash_worker_cls():
             original = torch.Tensor.record_stream
             torch.Tensor.record_stream = lambda self, stream: None
             extend = batch.forward_mode.is_extend() or batch.is_extend_in_batch
+            self._batch = batch
             t0 = time.perf_counter()
             self._draft_ms = None
             self._round_shape = None
@@ -596,7 +655,9 @@ def spyre_dflash_worker_cls():
             hidden = logits_output.hidden_states
             if hidden is None:
                 raise RuntimeError("Spyre DFLASH tree: the verify returned no target taps")
-            self._pending = hidden.to("cpu").float().reshape(n, -1)[torch.tensor(path)].clone()
+            self._pending = hidden.to("cpu").reshape(n, -1)[torch.tensor(path)].float().clone()
+            if self.tap_store is not None:  # rows in path order = positions prefix .. prefix + accept
+                self._store_taps(hidden.to("cpu").reshape(n, -1)[torch.tensor(path)], prefix)
             logits_output.hidden_states = None
             self._tree_log = dict(accept=accept, nodes=n, depth=int(depth.max()), path=list(path))
             # SPYRE_DFLASH_ID_LOG: the round's tree, the target argmax per node and the accepted path
@@ -851,7 +912,8 @@ def spyre_dflash_worker_cls():
             from sglang_spyre_backend import oor_timers as _oor
 
             _t = _oor.now() if _oor.ON else 0.0
-            hidden = target_hidden.to("cpu").float()
+            raw = target_hidden.to("cpu")
+            hidden = raw.float()
             if extend_lens is not None and _oor.ON:
                 _oor.add("app_d2h", 1e3 * (_oor.now() - _t))
             if extend_lens is not None:  # prefill: the prompt (or a chunk of it)
@@ -860,12 +922,23 @@ def spyre_dflash_worker_cls():
                     raise NotImplementedError("Spyre DFLASH (first path): batch size 1 only")
                 pos = positions.to("cpu")
                 first = int(pos[0])
+                rows = hidden[: lens[0]]
+                if self.tap_store is not None:
+                    self._store_taps(raw[: lens[0]], first)
+                    req = self._batch.reqs[0]  # the Req object itself: a chunk continuation is the same object
+                    if first > 0 and not (self._req is req and d.n[0] == first):
+                        # a radix prefix hit: the cached prefix's rows from the tap store, then this extend's,
+                        # appended from row 0 as one prompt (the radix-OFF prefill's append, same 64-row chunks)
+                        rows = torch.cat([self._cached_taps(first).float(), rows])
+                        first = 0
+                        self.radix_hit_rows = getattr(self, "radix_hit_rows", 0) + int(pos[0])
+                    self._req = req
                 if first == 0:
                     d.reset(1, self._max_rows())
                     self._pending = None
                 elif d.n[0] != first:
                     raise RuntimeError(f"Spyre DFLASH: chunk at {first}, drafter holds {d.n[0]} rows")
-                d.append([hidden[: lens[0]]])
+                d.append([rows])
                 if _oor.ON:
                     _oor.add("app", 1e3 * (_oor.now() - _t), "app_n")
                 return
@@ -874,6 +947,22 @@ def spyre_dflash_worker_cls():
                 raise NotImplementedError("Spyre DFLASH (first path): batch size 1 only")
             rows = hidden.view(len(commit), self.block_size, -1)[0, : commit[0]]
             self._pending = rows.clone()
+            if self.tap_store is not None:  # the committed rows = the block's first commit rows, at prefix ..
+                start = int(positions.to("cpu").reshape(-1)[0])
+                self._store_taps(raw.view(len(commit), self.block_size, -1)[0, : commit[0]], start)
+
+        # -- radix: the target taps of every KV slot this request wrote -------------------------------------
+
+        def _req_slots(self, start: int, end: int) -> torch.Tensor:
+            b = self._batch
+            row = int(b.req_pool_indices.reshape(-1)[0])
+            return self.model_runner.req_to_token_pool.req_to_token[row, start:end].to("cpu").to(torch.int64)
+
+        def _store_taps(self, rows: torch.Tensor, start: int) -> None:
+            self.tap_store.put(self._req_slots(start, start + int(rows.shape[0])), rows, start)
+
+        def _cached_taps(self, n: int) -> torch.Tensor:
+            return self.tap_store.get(self._req_slots(0, n), 0)
 
     if os.environ.get("SPYRE_STF_RESIDENT", "0") == "1":  # STF-R E3: N-round resident segments (stf_e3_worker.py)
         from sglang_spyre_backend import stf_e3_worker
