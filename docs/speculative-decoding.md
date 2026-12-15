@@ -55,6 +55,29 @@ NOSPEC=1 tests/run_xpress.sh si si-nospec-tp1 1
 python tests/xpress_compare.py results/nospec-tp1.json results/xpress-tp1.json   # token-exact + near-tie report
 ```
 
+### Radix (prefix cache) ON with DFLASH / XPress
+
+Drop `--disable-radix-cache` to serve DFLASH (XPress or DFlash2 drafts) with SGLang's prefix cache. A prefix hit reuses
+the target's cached KV pages (page-granular, 128 tokens) and the drafter's context for the cached prefix:
+
+- Upstream SGLang's `DFlashWorkerV2` keeps the draft KV in a pool that aliases the target's KV slot space, so a hit
+  reuses it directly. The Spyre drafter keeps a dense per-request context cache instead, so the worker keeps the DFlash
+  target taps of every KV slot a request wrote in a host store keyed by that slot (`dflash_worker.TapStore`). The store
+  is filled from the prefill rows and the committed verify rows (chain and tree).
+- On a hit, the worker rebuilds the drafter from row 0: the cached prefix's taps from the store, then the extend's
+  taps, through the same append graphs a radix-OFF prefill uses. A context row depends only on its token's taps and
+  position, so the rebuilt context is the one a full prefill writes, and the drafts (and the acceptance length) do not
+  change. If a slot was written at another position, or never written, the worker raises an error instead of drafting
+  from a wrong context.
+- Host memory: one row of taps per KV slot (Qwen3-8B: 5 x 4096 fp16 = 40 KiB per token), bounded by
+  `--max-total-tokens`. With the radix cache off, nothing is stored and the code path does not change.
+- bs 1 chain and tree workers only. `SPYRE_STF_RESIDENT` and `SPYRE_DFLASH_FOREST` refuse to run with the radix cache.
+  spyre-inference refuses prefix caching for DFlash/XPress (`validate_dflash_config`).
+
+Card-free test: `tests/test_dflash_radix_e2e.py`. Card bench (shared system prompt + questions + repeats):
+`tests/run_radix_spec.sh <tag> <card> [--radix] [--no-spec] [--logprobs]` (`tests/radix_spec_bench.py`,
+`tests/data/radix_spec_cases.json`).
+
 ## DFlash2 / STF: Qwen3.8-27B TP 4
 
 `tests/run_dflash_tp4.sh` (SPYRE_DFLASH worker with sglang-spyre's DFlash2 drafter, the device-adaptive tree verify
