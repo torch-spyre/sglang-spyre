@@ -286,12 +286,64 @@ def install_config_hooks() -> None:
     _patch_config_parse()
 
 
+def _replicable_heads(num_heads: int, num_kv_heads: int, tp_size: int) -> bool:
+    """Heads that TP shards without padding: query heads split evenly, and KV heads either split
+    evenly or replicate (``QKVParallelLinear``: ``tp_size % kv == 0`` gives ``tp_size // kv`` replicas)."""
+    if tp_size <= 1 or num_heads % tp_size:
+        return False
+    return num_kv_heads % tp_size == 0 or tp_size % num_kv_heads == 0
+
+
+def _patch_unaligned_cpu_tp() -> None:
+    """Keep replicable KV heads unpadded on SGLang's ``device == "cpu"`` load path.
+
+    Spyre serves through ``ModelRunner``'s cpu branch, which runs
+    ``update_config.adjust_config_with_unaligned_cpu_tp``. When the total KV heads do not divide the TP
+    size it pads them (gemma-4 at TP4: full-attention KV heads 2 -> 4, query heads 16 -> 32) and relies on
+    ``linear.py``'s ``_is_cpu`` loader branch to zero-pad the checkpoint rows. That branch is off on
+    Spyre, so the checkpoint k_proj [2 x 512 rows] was narrowed at rank 3's padded offset 1536 and the
+    load failed (IndexError, start out of range [-1024, 1024]). vLLM (spyre-inference) keeps 2 KV heads
+    and replicates each over tp/2 ranks; ``QKVParallelLinear`` does the same when the config is left
+    alone. So when the query heads split evenly and the KV heads replicate, the padded counts are put
+    back (everything else the function does, MoE intermediate padding and the ``original_*`` stamps,
+    is kept)."""
+    from sglang.srt.model_executor import model_runner
+
+    original = model_runner.adjust_config_with_unaligned_cpu_tp
+    if getattr(original, "_spyre_replicated_kv", False):
+        return
+
+    def adjust_config_with_unaligned_cpu_tp(model_config, load_config, tp_size):
+        heads = model_config.num_attention_heads
+        kv_heads = model_config.get_total_num_kv_heads()
+        configs = [model_config, model_config.hf_config, model_config.hf_text_config]
+        keys = ("num_attention_heads", "num_key_value_heads")
+        saved = [(c, {k: vars(c)[k] for k in keys if k in vars(c)}) for c in {id(c): c for c in configs}.values()]
+        out = original(model_config, load_config, tp_size)
+        if _replicable_heads(heads, kv_heads, tp_size) and out.get_total_num_kv_heads() != kv_heads:
+            for config, values in saved:
+                for key in keys:
+                    if key in values:
+                        setattr(config, key, values[key])
+                    elif key in vars(config):
+                        delattr(config, key)
+            logger.info(
+                "Spyre TP%d: keeping %d query / %d KV heads (KV replicated x%d) instead of SGLang's cpu head padding.",
+                tp_size, heads, kv_heads, max(1, tp_size // kv_heads),
+            )
+        return out
+
+    adjust_config_with_unaligned_cpu_tp._spyre_replicated_kv = True
+    model_runner.adjust_config_with_unaligned_cpu_tp = adjust_config_with_unaligned_cpu_tp
+
+
 def install() -> None:
     """Patch SGLang's config parse, final-logit softcap and gemma-4 MoE forward."""
     global _INSTALLED
     if _INSTALLED:
         return
     _patch_config_parse()
+    _patch_unaligned_cpu_tp()
     _patch_final_logit_softcap()
     try:
         from sglang.srt.models.gemma4_causal import Gemma4MoE
