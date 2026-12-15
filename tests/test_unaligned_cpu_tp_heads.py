@@ -165,3 +165,39 @@ def test_real_sglang_adjust_on_gemma4_config():
     c = kept.hf_text_config
     assert (c.num_attention_heads, c.num_key_value_heads, c.swa_num_key_value_heads) == (16, 2, 8)
     assert kept.get_total_num_kv_heads() == 2 and kept.get_num_kv_heads(4) == 1
+
+
+def test_gemma4_tp4_replicated_kv_attention_matches_full():
+    """TP4 emulation of a gemma-4 full-attention layer (16 q / 2 kv heads, head 512 scaled down to 64,
+    k_eq_v): each rank's QKV slice from the real ``QKVParallelLinear`` loader, GQA with its 1 local KV
+    head, then the ranks' head outputs concatenated == the unsharded GQA attention."""
+    import torch.nn.functional as F
+    import sglang.srt.layers.linear as linear
+
+    g = torch.Generator().manual_seed(0)  # not torch.manual_seed: it seeds (and opens) the Spyre device too
+    hidden, head, nq, nkv, tokens = 128, 64, 16, 2, 7
+    wq = torch.randn(nq * head, hidden, generator=g) / hidden ** 0.5
+    wk = torch.randn(nkv * head, hidden, generator=g) / hidden ** 0.5
+    x = torch.randn(tokens, hidden, generator=g)
+
+    def attn(q, k, v, hq, hkv):
+        q = q.view(tokens, hq, head).transpose(0, 1)
+        k = k.view(tokens, hkv, head).transpose(0, 1).repeat_interleave(hq // hkv, dim=0)
+        v = v.view(tokens, hkv, head).transpose(0, 1).repeat_interleave(hq // hkv, dim=0)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(0, 1)  # [T, hq, head]
+
+    ref = attn(x @ wq.T, x @ wk.T, x @ wk.T, nq, nkv)
+    outs = []
+    for rank in range(4):
+        orig = linear._resolve_linear_group
+        linear._resolve_linear_group = lambda group, r=rank: linear._LogicalGroup(r, 4)
+        try:
+            qkv = linear.QKVParallelLinear(hidden, head, nq, nkv, bias=False, params_dtype=torch.float32)
+        finally:
+            linear._resolve_linear_group = orig
+        for sid, w in (("q", wq), ("k", wk), ("v", wk)):
+            qkv.weight_loader(qkv.weight, w, sid)
+        y = x @ qkv.weight.data.T
+        q, k, v = y.split([qkv.num_heads * head, head, head], dim=-1)
+        outs.append(attn(q, k, v, qkv.num_heads, qkv.num_kv_heads))
+    torch.testing.assert_close(torch.cat(outs, dim=1), ref, rtol=1e-5, atol=1e-5)
