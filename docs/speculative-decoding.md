@@ -106,7 +106,8 @@ On realistic, STF is 2.03x spec-free and 1.65x EAGLE-4, but only 1.07x plain DFl
 delta GDN verify accepts more per round (5.49 vs 4.56 tokens). On the card, though, its round costs about the same as the width-8 chain's (median 279 ms = draft 31 + verify 162 +
 commit 85, against 263 ms = draft 31 + verify 219 + 12), so most of the speedup over EAGLE-4 comes from the DFlash2
 drafter itself. On MMLU, STF is 1.05x DFlash2. STF runs the fp8 drafter (mlp, fc) and plain DFlash2 runs the
-published weights, so these ratios include the fp8 drafter's effect.
+published weights. With the fp8 drafter off as well, STF realistic is 14.09 tok/s (accept 5.45, gate PASS 10/10; round
+284 ms = draft 36 + verify 163 + commit 82), i.e. 1.05x plain DFlash2 like for like. The fp8 drafter adds ~1.4%.
 With `SPYRE_GDN_DELTA_CANON_COMMIT` unset (the default), STF realistic measured 14.02 with identical
 rounds and accepts (run-to-run noise). The deferred fold (FOLD=1) needs canonical inputs for the folded commit too
 (not on this branch). With them it is lossless on 57f6bd95 but slower (12.72 realistic), so FOLD=0 is recommended
