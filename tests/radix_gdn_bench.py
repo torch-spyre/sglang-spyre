@@ -45,7 +45,12 @@ def build_cases(tokenizer, bench: str, n: int, system_tokens: int, system_offset
     system = tokenizer.decode(ids[system_offset: system_offset + system_tokens])
     cases = []
     for c in raw:
-        msgs = [{"role": "system", "content": system}] + list(c["messages"])
+        msgs = [dict(m) for m in c["messages"]]
+        if msgs and msgs[0]["role"] == "system":
+            # the template takes one leading system turn: the shared text leads it, the case's own system text follows
+            msgs[0]["content"] = system + "\n\n" + msgs[0]["content"]
+        else:
+            msgs = [{"role": "system", "content": system}] + msgs
         text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True,
                                              reasoning_effort="xhigh")
         cases.append({"subject": c["subject"], "input_ids": tokenizer(text, add_special_tokens=False).input_ids})
