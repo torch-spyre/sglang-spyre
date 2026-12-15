@@ -143,6 +143,70 @@ def test_radix_multiturn_decode_tracks(target, gdn, monkeypatch):
     assert on[2] >= 256, f"turn 2 hit {on[2]} tokens: the decode-time snapshot at 256 was not reused"
 
 
+def _vfio_fds():
+    out = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            t = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        if t.startswith("/dev/vfio"):
+            out.append(t)
+    return out
+
+
+@pytest.mark.parametrize("gdn", ["host", "device"])
+def test_decode_track_never_pins_or_starts_the_runtime(target, gdn, monkeypatch):
+    """Regression: SGLang's ``prepare_for_decode`` stages the decode track mask with ``pin_memory()``, which under
+    torch_spyre starts the runtime on card 0 whatever the process's card. A radix decode that crosses a track
+    boundary must neither pin a tensor nor start the runtime, and must leave no /dev/vfio fd open."""
+    for k, v in GDN_MODES[gdn].items():
+        monkeypatch.setenv(k, v)
+    calls, tracks = [], []
+
+    def no_pin(t, *a, **k):  # never the real pin_memory: it would open a card
+        calls.append("pin_memory")
+        return t
+
+    def no_runtime(*a, **k):
+        calls.append("start_runtime")
+        raise RuntimeError("card-free test started the Spyre runtime")
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", no_pin)
+    try:
+        import torch_spyre._C as spyre_c
+
+        monkeypatch.setattr(spyre_c, "start_runtime", no_runtime)
+    except ImportError:
+        pass
+    from sglang_spyre_backend import gdn_backend
+
+    build = gdn_backend.SpyreGDNAttnBackend._build_track
+
+    def spy(self, forward_batch, step):
+        out = build(self, forward_batch, step)
+        if out and step.mode == "decode":
+            tracks.append(out)
+        return out
+
+    monkeypatch.setattr(gdn_backend.SpyreGDNAttnBackend, "_build_track", spy)
+    assert not _vfio_fds()
+    g = torch.Generator().manual_seed(13)
+    p1 = [int(x) for x in torch.randint(3, cpu.VOCAB, (100,), generator=g)]
+    cpu.load_plugins()
+    with cpu.host_spyre_kernels(), torch.no_grad():
+        sched = cpu.build_scheduler(cpu.server_args(
+            target, None, chunked_prefill_size=CHUNK, disable_radix_cache=False, max_mamba_cache_size=8,
+            mamba_track_interval=128))
+        _run(sched, "p", p1, 40)  # decode crosses seq_len 128: a decode-time track
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    assert ScheduleBatch.prepare_for_decode._spyre_unpinned
+    assert tracks, "no decode-time track ran: the check did not reach the pinned staging"
+    assert calls == [], calls
+    assert not _vfio_fds(), _vfio_fds()
+
+
 # --------------------------------------------------------------------------- unit pieces of the track
 
 
