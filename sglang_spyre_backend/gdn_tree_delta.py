@@ -519,6 +519,21 @@ def tree_delta_prod_graph(k_hi, k_lo, q_hi, q_lo, prev_roots, eye_v, nreq: int, 
     n = nreq * width
     k = dev.join_hilo(k_hi, k_lo).reshape(nreq, width, hv, dk)
     q = dev.join_hilo(q_hi, q_lo).reshape(nreq, width, hv, dk)
+    if nreq > 1:
+        # B > 1 (2026-12-16, torch-spyre 57f6bd95): the fp32 torch.stack of the per-request products does not lower
+        # ("writers of buf store mixed element arrangements ['DL16_TO_FP32', 'STANDARD']"). Split each request's
+        # products to fp16 hi/lo first and concatenate the fp16 halves: the same elementwise values in the same row
+        # order as splitting the stacked tensor (bit-identical on the host), no mixed-arrangement fp32 buffer.
+        eye = eye_v.to(torch.float32)
+        parts = [[], [], [], []]
+        for b in range(nreq):
+            u_b, sq_b = _root_products(k[b:b + 1], q[b:b + 1], prev_roots[3 * b: 3 * b + 3], eye, 1, width,
+                                       _prod_chunk(width))
+            dv = u_b.shape[-1]
+            for i, t in enumerate((*dev._split_in_graph(u_b.reshape(width, hv, dv)),
+                                   *dev._split_in_graph(sq_b.reshape(width, hv, dv)))):
+                parts[i].append(t)
+        return tuple(torch.cat(t, 0) for t in parts)
     u, sq = _root_products(k, q, prev_roots, eye_v.to(torch.float32), nreq, width, _prod_chunk(width))
     dv = u.shape[-1]
     return (*dev._split_in_graph(u.reshape(n, hv, dv)), *dev._split_in_graph(sq.reshape(n, hv, dv)))
@@ -1163,6 +1178,8 @@ class DeltaTreeRunner:
         tag = f"v{plan.nreq}x{plan.width}c{self.chunk}" + _form_suffix()
         if split3_enabled():
             tag = "V3" + tag  # the 3-graph form: its own compiled cache entry and seed-map keys
+            if plan.nreq > 1:
+                tag += "h"  # B > 1 products graph: per-request fp16 hi/lo concat (tree_delta_prod_graph), own seeds
         rows = plan.rows
         # y, and the scratch the later commit reads (_scratch_pairs; every form, 2026-11-26)
         ref = spyre_selftest.reference(
