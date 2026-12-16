@@ -511,6 +511,27 @@ def test_forest_chain_k1_node_is_lossless(models, bs):
     print(f"\nchain K=1 B={bs}: {getattr(worker, 'forest_stats', None)}")
 
 
+@pytest.mark.parametrize("bs", [1, 4, 8])
+def test_forest_chain_k1_delta_is_lossless(models, bs):
+    """The fair batched DFlash2 chain (blog 2026-12-16): K = 1 chains through the SAME delta verifier STF uses
+    (SPLIT3 3-graph verify + the single forest commit, split commit off), so DFlash2 vs STF differs only in the
+    drafter / tree. Token-equal to spec-free at B = 1, 4, 8."""
+    from sglang_spyre_backend import gdn_tree_delta as gtd
+
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    g0, s0 = gtd.VERIFY3_CALLS[0], F.SPLIT_STATS["split"]
+    with _env(SPYRE_DFLASH_FOREST_K="1", SPYRE_DFLASH_FOREST_SPLIT_COMMIT="0"):
+        want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, "delta3", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert max(sizes) == bs
+    assert verifies > 0 and commits > 0, "the delta forest did not run"
+    assert gtd.VERIFY3_CALLS[0] > g0, "the 3-graph verify did not run"
+    assert F.SPLIT_STATS["split"] == s0, "the split (csubH) commit ran"
+    print(f"\nchain K=1 delta B={bs}: {getattr(worker, 'forest_stats', None)}")
+
+
 def test_forest_b16_refill_joins_keep_drafter_width(models):
     """Refill: 6 requests join mid-decode (dead slots taken, no compaction). Token-equal, and the drafter is only
     ever seated at W = 16 (world 1, bucket 16), so serving compiles one drafter graph set."""

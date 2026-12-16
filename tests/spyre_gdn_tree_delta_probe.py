@@ -112,8 +112,14 @@ def pf_tree(t, gen, topk=4, deep=0.6, max_depth=None):
     return par
 
 
+CHAIN = [False]  # --chain: every request's tree is an n-node chain (the DFlash2 K=1 forest's shape)
+
+
 def trees_for(n, nreq, seed):
-    """Request 0: the fixed EAGLE-like tree; the rest: random parent-first EAGLE-shape trees."""
+    """Request 0: the fixed EAGLE-like tree; the rest: random parent-first EAGLE-shape trees. ``--chain``: every
+    request is the chain ``[-1, 0, 1, ..., n-2]`` (the batched DFlash2 chain through the delta verifier)."""
+    if CHAIN[0]:
+        return [[-1] + list(range(n - 1)) for _ in range(nreq)]
     gen = torch.Generator().manual_seed(seed + 100 * n + nreq)
     # no fixed tree for e.g. n=24 (pb1_split3rows, 2026-11-28): request 0 gets a random parent-first tree too
     first = list(TREES[n]) if n in TREES else pf_tree(n, gen)
@@ -858,9 +864,11 @@ def main():
     ap.add_argument("--device-index", type=int, default=0)
     ap.add_argument("--no-card-materialize", action="store_true", help="deferred (card): skip the final card commit")
     ap.add_argument("--cpu-dry-run", action="store_true")
+    ap.add_argument("--chain", action="store_true", help="every tree an n-node chain (DFlash2 K=1 shape)")
     ap.add_argument("--allow-known-wrong", action="store_true",
                     help="dcommit_serving: run the raw-layout commit (the pf3 known-wrong form; needs the user's OK)")
     args = ap.parse_args()
+    CHAIN[0] = args.chain
     if args.part == "cpureal":
         cpu_real(args)
         return
