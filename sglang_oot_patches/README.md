@@ -1,18 +1,17 @@
-# SGLang 0.5.23 compatibility patch
+# SGLang 1.0.0 compatibility patch
 
-SGLang 0.5.23 supports (anchors re-taken from 0.5.23; the patch set was written for 0.5.21) out-of-tree devices, but compatibility gaps
-remain for a text-only Spyre environment:
+SGLang 1.0.0 supports out-of-tree devices, but compatibility gaps remain for a
+text-only Spyre environment:
 
-- `support_triton()` treats every custom attention backend as Triton-capable.
 - Image-processor registration requires `torchvision`.
-- Gemma-4's server-argument hook accepts only in-tree attention backends.
 - Transformers construction assumes every backbone uses HF's custom-attention
   dispatch interface. The Spyre integration explicitly binds the adapter's
   attention calls to a backend, so models such as GPT-Neo do not need that HF
   interface. Generation uses SGLang-Spyre's existing paged-attention backend.
 
-Two 0.5.18 patches are gone. SGLang 0.5.21 imports `decode_jpeg` lazily and
-registers the Qwen3-ASR configuration names idempotently itself.
+Two more patches are gone in 1.0.0: `support_triton()` now follows the
+platform's `supports_triton` capability (off on Spyre), and Gemma-4 accepts the
+out-of-tree platform's default attention backend (`spyre_paged`).
 
 Run this once in the environment where the pinned SGLang is installed:
 
@@ -22,9 +21,7 @@ python -m sglang_oot_patches.apply
 
 The patch is idempotent. It:
 
-- excludes `spyre` and `spyre_paged` from Triton dispatch;
 - makes the unused image-processor registration optional;
-- adds the two Spyre backend names to Gemma-4's allowlist;
 - extracts an overridable Transformers construction method, preserving upstream
   behavior by default. The HF-adapters wrapper delegates to upstream for
   compatible backbones. Only stock backbones lacking HF custom-attention support

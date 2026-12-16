@@ -16,7 +16,7 @@
 
 Batched GQA over ``[kv_head, group, query, D]``, one accumulator, store fuses.
 
-Ported verbatim from ``spyre_inference/v1/attention/ops/page_attn_prefill.py`` at spyre-inference 3e880fc
+Ported verbatim from ``spyre_inference/v1/attention/ops/page_attn_prefill.py`` at spyre-inference dd9d5d1a
 (only the import paths differ).
 """
 

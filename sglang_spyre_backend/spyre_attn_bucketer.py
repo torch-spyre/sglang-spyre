@@ -15,7 +15,7 @@
 """Bucketer for the attention kernel's compiled variants.
 
 Ported from ``spyre_inference/v1/attention/spyre_attn_bucketer.py`` at spyre-inference
-3e880fc (dynamic page counts #1585/#1707/#1752, no KV ladder #1756, shared-slot decode
+dd9d5d1a (dynamic page counts #1585/#1707/#1752, no KV ladder #1756, shared-slot decode
 #1757/#1863/#1897, window page bounds #1843). SGLang changes, all on the config input:
 a ``BucketerConfig`` with the engine limits instead of vLLM's ``VllmConfig`` (no pooling
 runner cap), ``extra_query_buckets`` (the speculative verify widths and
@@ -322,15 +322,19 @@ PREFILL_PAGE_GRANULARITY = 8
 MIN_PREFILL_PAGES = 2
 
 
-def _prefill_page_range(page_range: DynamicRange) -> DynamicRange:
-    """Return ``page_range`` with its bounds rounded up to multiples of
-    ``PREFILL_PAGE_GRANULARITY``.
+def _prefill_page_range(
+    page_range: DynamicRange, granularity: int = PREFILL_PAGE_GRANULARITY
+) -> DynamicRange:
+    """Return ``page_range`` with its bounds rounded up to multiples of ``granularity``.
 
-    Returns ``page_range`` unchanged when the rounded range holds a single page count.
+    Returns ``page_range`` unchanged when the granularity is 1 or the rounded range holds a
+    single page count.
     """
     from torch_spyre._inductor import config as ts_config
 
-    g = PREFILL_PAGE_GRANULARITY
+    g = granularity
+    if g == 1:
+        return page_range
     min_pages = -(-page_range["min"] // g) * g
     max_pages = -(-page_range["max"] // g) * g
     if not min_pages < max_pages:
@@ -449,6 +453,7 @@ class SpyreAttnBucketer:
         config: BucketerConfig,
         *,
         declare_pages: bool = False,
+        prefill_granularity: int = PREFILL_PAGE_GRANULARITY,
         sliding_window: int | None = None,
         kv_row: tuple[int, int] | None = None,
         kv_pages: int | None = None,
@@ -514,7 +519,9 @@ class SpyreAttnBucketer:
             self._page_range = _declared_page_range(decode_pages)
         if self._page_range is not None:
             if sliding_window is None:
-                self._prefill_page_range = _prefill_page_range(self._page_range)
+                self._prefill_page_range = _prefill_page_range(
+                    self._page_range, prefill_granularity
+                )
             else:
                 self._prefill_page_range = _declared_page_range(prefill_pages)
 
@@ -612,9 +619,9 @@ class SpyreAttnBucketer:
 
     @property
     def prefill_page_range(self) -> DynamicRange | None:
-        """``page_range`` for a prefill sequence (query width > 1): in multiples of
-        ``PREFILL_PAGE_GRANULARITY``, or under a sliding window up to the pages its widest
-        query's windows touch."""
+        """``page_range`` for a prefill sequence (query width > 1): in multiples of the prefill
+        granularity (1 for a query too wide to group pages), or under a sliding window up to the
+        pages its widest query's windows touch."""
         return self._prefill_page_range
 
     def find_declared_pages(self, num_blocks: int, prefill: bool = False) -> int:

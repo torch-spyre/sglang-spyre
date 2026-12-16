@@ -386,6 +386,18 @@ class TestDeclaredPages:
             32,
         ]
 
+    def test_ungrouped_prefill_keeps_its_own_page_count(self):
+        """A query too wide to group pages walks one page per trip, so its prefill takes the
+        decode page range, still floored at two pages."""
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=31 * BLOCK_SIZE),
+            declare_pages=True,
+            prefill_granularity=1,
+            kv_row=NARROW_KV_ROW,
+        )
+        assert b.prefill_page_range == b.page_range == {"min": 1, "max": 31, "granularity": 1}
+        assert [b.find_declared_pages(n, prefill=True) for n in (1, 2, 9, 31)] == [2, 2, 9, 31]
+
     def test_a_prefill_on_the_per_sequence_range_covers_two_pages(self):
         """Too short for multiples of eight, prefill takes the per-sequence range, but a
         one-page prefill still runs over two: one page lets its unused slots through."""

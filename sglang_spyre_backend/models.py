@@ -323,7 +323,7 @@ def install() -> None:
 
 
 def _patch_config_parse() -> None:
-    from sglang.srt.utils.hf_transformers import config as hf_config_mod
+    from sglang.srt.hf_transformers import config as hf_config_mod
 
     parser_cls = hf_config_mod.HfModelConfigParser
     if getattr(parser_cls, "_spyre_patched", False):

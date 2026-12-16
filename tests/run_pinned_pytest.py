@@ -5,20 +5,11 @@ before running pytest. Test-harness only."""
 import os
 import sys
 
-import sglang.srt.utils.common as common  # noqa: E402
+import sglang.srt.utils.device as device  # noqa: E402
 
 cpus = sorted(os.sched_getaffinity(0))
-common.get_physical_cpus_by_numa = lambda: {0: cpus}
-try:
-    import sglang.srt.utils.numa_utils as nu
-
-    for name in ("get_physical_cpus_by_numa",):
-        if hasattr(nu, name):
-            setattr(nu, name, common.get_physical_cpus_by_numa)
-    if hasattr(nu, "get_cpu_ids_by_node"):
-        nu.get_cpu_ids_by_node = common.get_cpu_ids_by_node
-except ImportError:
-    pass
+# get_cpu_ids_by_node, and numa_utils through it, reads this module global.
+device.get_physical_cpus_by_numa_or_block = lambda: {0: cpus}
 os.environ.setdefault("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}-{cpus[-1]}")
 
 # Guarded: multiprocessing's spawn start method re-imports this script as __mp_main__ in every child (test_tp,

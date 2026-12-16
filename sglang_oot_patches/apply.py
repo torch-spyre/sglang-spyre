@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""Apply the SGLang 0.5.23 compatibility patches needed by the Spyre backend.
+"""Apply the SGLang 1.0.0 compatibility patches needed by the Spyre backend.
 
-(Anchors re-taken from 0.5.23, 2026-12; the patch set is the one written for 0.5.21.)
-SGLang 0.5.23 already handles OOT device admission, CPU-safe host-cache
-imports, native RoPE fallback, a lazy ``decode_jpeg`` import and an idempotent
-``qwen3_asr`` config registration, so the 0.5.18 patches for the last two are
-gone. Its global ``support_triton`` helper still treats unknown attention
-backends as Triton-capable, so exclude the two Spyre backend names, and
-image-processor registration still requires torchvision. Gemma-4's
-server-argument hook accepts only in-tree attention backends, so the Spyre
-backend names are added to its allowlist. Transformers construction gains an
-overridable factory for adapter-owned attention. Idempotent: an already-patched
-file is skipped.
+SGLang 1.0.0 gates ``support_triton`` on the platform capability (Spyre has
+none) and admits an out-of-tree platform's default attention backend for
+Gemma-4, so the 0.5.23 patches for both are gone. Image-processor registration
+still requires torchvision, and Transformers construction gains an overridable
+factory for adapter-owned attention. Idempotent: an already-patched file is
+skipped.
 
 Run inside the venv where sglang is installed:
     python sglang_oot_patches/apply.py
@@ -103,19 +98,6 @@ _TRANSFORMERS_FACTORY = '''    def _create_transformers_model(self):
 PATCHES = [
     # (relative path, old, new)
     (
-        "utils/common.py",
-        """    return current_platform.capabilities.supports_triton and backend not in [
-        "torch_native",
-        "intel_amx",
-    ]""",
-        """    return current_platform.capabilities.supports_triton and backend not in [
-        "torch_native",
-        "intel_amx",
-        "spyre",
-        "spyre_paged",
-    ]""",
-    ),
-    (
         "configs/utils.py",
         """    AutoImageProcessor.register(
         config, slow_image_processor_class=image_processor, exist_ok=True
@@ -127,27 +109,6 @@ PATCHES = [
     except ImportError:
         # Text-only out-of-tree runtimes need not install torchvision.
         pass""",
-    ),
-    (
-        "arg_groups/model_hook.py",
-        """            "intel_xpu",
-            "intel_amx",
-            "aiter",
-        )
-        assert (
-            prefill_backend in accepted_backends and decode_backend in accepted_backends
-        ), (
-            "Gemma4 only supports""",
-        """            "intel_xpu",
-            "intel_amx",
-            "aiter",
-            "spyre",
-            "spyre_paged",
-        )
-        assert (
-            prefill_backend in accepted_backends and decode_backend in accepted_backends
-        ), (
-            "Gemma4 only supports""",
     ),
     # HF-adapters bypasses HF attention dispatch, including on GPT-Neo.
     (
@@ -171,7 +132,7 @@ def main() -> int:
             continue
         if old not in src:
             raise RuntimeError(
-                f"{rel}: patch anchor not found; expected sglang==0.5.23"
+                f"{rel}: patch anchor not found; expected sglang==1.0.0"
             )
         with open(path, "w") as f:
             f.write(src.replace(old, new, 1))

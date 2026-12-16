@@ -59,15 +59,14 @@ def _install_exact_chunk_fill() -> None:
     tokens, at any token boundary (spyre-inference 3e880fc serves the parity recipe this way). SGLang's PrefillAdder
     instead floors a chunk to a whole page: with --enable-mixed-chunk and 3 running decodes the 509-token budget
     becomes a 384-token chunk at page 128 (71 of the cics_like trace's mixed steps), so a long prompt takes more,
-    smaller steps. SGLang's own exact-fill mode (SGLANG_EXACT_CHUNK_FILL, PrefillAdder.exact_chunk_fill) is that
-    accounting; upstream gates it to gfx95 only, so enable it here. Radix still matches page-aligned prefixes.
+    smaller steps. SGLang's own exact-fill mode (PrefillAdder.exact_chunk_fill) is that accounting; SGLang
+    gates it to gfx95 only (schedule_policy._use_exact_chunk_fill), so enable it here. Radix still matches page-aligned prefixes.
     """
     import os
 
     if os.environ.get("SGLANG_SPYRE_EXACT_CHUNK_FILL", "1") != "1":
         return
     try:
-        from sglang.srt.environ import envs
         from sglang.srt.managers import schedule_policy
     except ImportError:
         return
@@ -75,7 +74,7 @@ def _install_exact_chunk_fill() -> None:
         return
 
     def _use_exact_chunk_fill() -> bool:
-        return bool(envs.SGLANG_EXACT_CHUNK_FILL.get())
+        return True
 
     _use_exact_chunk_fill._spyre = True
     schedule_policy._use_exact_chunk_fill = _use_exact_chunk_fill
@@ -185,12 +184,12 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
             return getattr(server_args, name, default)
 
         problems = []
-        for name in ("dp_size", "pp_size", "nnodes", "attn_cp_size", "ep_size", "moe_dp_size"):
+        for name in ("dp_size", "attn_dp_size", "pp_size", "nnodes", "attn_cp_size", "ep_size", "moe_dp_size"):
             if int(_get(name, 1) or 1) != 1:
                 problems.append(f"{name}={_get(name)} (must be 1)")
         if int(_get("base_gpu_id", 0) or 0) != 0 or int(_get("gpu_id_step", 1) or 1) != 1:
             problems.append("base_gpu_id/gpu_id_step must be 0/1 so the card index equals the TP rank")
-        for name in ("enable_dp_attention", "enable_dp_lm_head", "enable_symm_mem"):
+        for name in ("enable_dp_lm_head", "enable_symm_mem"):
             if _get(name, False):
                 problems.append(f"{name} is not supported")
         if _get("dtype", "float16") not in ("float16", "half"):

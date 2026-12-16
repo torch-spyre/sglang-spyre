@@ -2,7 +2,6 @@
 
 import contextlib
 import os
-import sys
 
 # CRITICAL: spyreccl env vars must be set at MODULE IMPORT TIME, not in
 # init_backend(). libspyre_comms.so reads RANK/WORLD_SIZE/LOCAL_RANK/
@@ -25,40 +24,6 @@ os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
 from sglang_spyre_backend import attn_select as _attn_select  # noqa: E402
 
 _attn_select.install()
-
-
-def _flash_attn_probe_compat() -> None:
-    """SGLang 0.5.23 x transformers 5.23: SGLang's ``_patch_flash_attn_availability`` (hf_transformers_patches,
-    written against transformers 5.19) replaces ``is_flash_attn_2_available`` with a no-argument lambda when a
-    bare ``flash_attn`` namespace is importable; transformers 5.23 calls it as
-    ``is_flash_attn_2_available(kernels_fallback_ok=...)`` (e.g. at GPT-Neo's import) and gets a TypeError.
-    Keep SGLang's answer (False) but accept any arguments, whether SGLang's patch ran already or runs later."""
-
-    def _false(*args, **kwargs):
-        return False
-
-    def _fix():
-        for name in ("transformers.utils", "transformers.utils.import_utils",
-                     "transformers.modeling_flash_attention_utils"):
-            mod = sys.modules.get(name)
-            fn = getattr(mod, "is_flash_attn_2_available", None) if mod is not None else None
-            code = getattr(fn, "__code__", None)
-            if code is not None and fn.__name__ == "<lambda>" and code.co_argcount == 0 and not code.co_flags & 0x0C:
-                setattr(mod, "is_flash_attn_2_available", _false)
-
-    try:
-        import sglang.srt.utils.hf_transformers_patches as hfp
-    except Exception:
-        return
-    orig = getattr(hfp, "_patch_flash_attn_availability", None)
-    if orig is not None and not getattr(orig, "_spyre_compat", False):
-        def patched():
-            orig()
-            _fix()
-
-        patched._spyre_compat = True
-        hfp._patch_flash_attn_availability = patched
-    _fix()
 
 
 def _install_device_module_stubs(spyre_mod) -> None:
@@ -174,8 +139,12 @@ def activate():
         if os.environ.get("FLEX_DEVICE") == "PF":
             for name in ("SPYRE_HAZARD_TRACKER", "SPYRE_HAZARD_COMPLETED_READS"):
                 os.environ.setdefault(name, "1")
+        # spyre-inference #1698: a process's first multi-threaded MKL vector-math
+        # call computes some chunks on a less accurate path, differently per
+        # process. A one-element call runs single-threaded and sets MKL up first.
+        import torch
 
-        _flash_attn_probe_compat()
+        torch.zeros(1, dtype=torch.float32, device="cpu").cos()
 
         # spyre-inference's configure_threading (#678, #1254): clamp the CPU thread
         # pools and default OMP_WAIT_POLICY=PASSIVE before the scheduler process
@@ -232,7 +201,7 @@ def activate():
         # worker calls init_backend(), so the model-config repairs are installed
         # here, deferred until SGLang's config module finishes importing.
         _install_when_imported(
-            "sglang.srt.utils.hf_transformers.config",
+            "sglang.srt.hf_transformers.config",
             "sglang_spyre_backend.models",
             "install_config_hooks",
         )
