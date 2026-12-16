@@ -195,14 +195,15 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         # TP4 host defaults (Granite-3.3-8B TP4 bs4: NUMA bind 1.04-1.06x, all-reduce ranges a further 1.02-1.04x
         # tok/s); both before the thread split and the rank spawn.
         bound = _bind_to_card_numa_node(tp)
-        ranges = _apply_allreduce_ranges(tp)
+        ranges = _apply_allreduce_ranges(tp, model=_model_key(server_args) if tp == 4 else None)
         if bound is not None or ranges:
             import sys
 
             # stderr, as the device-selection line: server logging is not configured yet here.
             print(
                 f"Spyre TP4 host defaults: numa_node={bound and bound[0]} cores={bound and bound[1]} "
-                f"allreduce_ranges={ranges} (opt out: SPYRE_NUMA_BIND=0, SPYRE_TP4_AR_RANGES=0)",
+                f"allreduce_ranges={ranges} rsag_from={os.environ.get('COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE')} "
+                "(opt out: SPYRE_NUMA_BIND=0, SPYRE_TP4_AR_RANGES=0)",
                 file=sys.stderr, flush=True,
             )
         # Spawn threads: split the host cores (the bound node's, unless SPYRE_NUM_CPUS is set) across the ranks.
@@ -563,25 +564,53 @@ def _pin_cards_for_job(tp: int) -> None:
 # 4 MiB: every algorithm the pool tries before RSAG is ranged to [0, 4 MiB), RSAG to [4 MiB, inf). Decode-size
 # messages (32 KiB) keep Offload_AllGatherSum, whose built-in range ends at 512 KiB.
 _AR_SPLIT_BYTES = 4 * 1024 * 1024
-_TP4_ALLREDUCE_RANGES = {
-    "COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE": f"{_AR_SPLIT_BYTES},inf",
-    **{
-        f"COLL_ALLREDUCE_{algo}_RANGE": f"0,{_AR_SPLIT_BYTES - 1}"
-        for algo in (
-            "PAIRWISEPOW2",
-            "SELFLESS_ALLGATHERSUM",
-            "BITREEBCAST",
-            "LINEARBCAST",
-            "GATHERSUMBCAST",
-            "ALLGATHERSUM",
+# Per model type, where the 4-card microbench at the model's own hidden size put the split. Gemma-4 26B A4B
+# (hidden 2816, fp16): RSAG beats the default in every round from 384 rows (2162688 B: 738 vs 776 us; the
+# 512-row mixed step 822 vs 1051 us; the stacked FFN pair 1347 vs 1986 us) and loses at 192 rows (755 vs 511 us).
+_AR_SPLIT_BYTES_BY_MODEL = {("gemma4", 2816): 384 * 2816 * 2}
+_AR_PRE_RSAG_ALGOS = (
+    "PAIRWISEPOW2",
+    "SELFLESS_ALLGATHERSUM",
+    "BITREEBCAST",
+    "LINEARBCAST",
+    "GATHERSUMBCAST",
+    "ALLGATHERSUM",
+)
+
+
+def _allreduce_ranges(split: int) -> dict:
+    """RSAG from ``split`` bytes up; every algorithm the pool tries before it below ``split``."""
+    return {
+        "COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE": f"{split},inf",
+        **{f"COLL_ALLREDUCE_{algo}_RANGE": f"0,{split - 1}" for algo in _AR_PRE_RSAG_ALGOS},
+    }
+
+
+_TP4_ALLREDUCE_RANGES = _allreduce_ranges(_AR_SPLIT_BYTES)
+
+
+def _model_key(server_args) -> tuple | None:
+    """``(model_type, hidden_size)`` of the served model's config, the text config's hidden size for a
+    multimodal wrapper (None when the config cannot be read)."""
+    try:
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(
+            server_args.model_path,
+            revision=getattr(server_args, "revision", None),
+            trust_remote_code=bool(getattr(server_args, "trust_remote_code", False)),
         )
-    },
-}
+        text = getattr(cfg, "text_config", None) or cfg
+        return getattr(cfg, "model_type", None), getattr(text, "hidden_size", None)
+    except Exception:
+        return None
 
 
-def _apply_allreduce_ranges(tp: int, environ=None) -> bool:
+def _apply_allreduce_ranges(tp: int, environ=None, model: tuple | None = None) -> bool:
     """Default the TP4 all-reduce ranges (``SPYRE_TP4_AR_RANGES=0`` opts out). Left alone when the user set
-    ``COLL_ALLREDUCE_ALGO`` or any ``COLL_ALLREDUCE_*_RANGE``. Set before the ranks spawn, which inherit it."""
+    ``COLL_ALLREDUCE_ALGO`` or any ``COLL_ALLREDUCE_*_RANGE``. Set before the ranks spawn, which inherit it.
+    ``model`` is ``(model_type, hidden_size)``: a model measured at its own sizes takes its split from
+    ``_AR_SPLIT_BYTES_BY_MODEL``, every other model the 4 MiB one."""
     import os
 
     env = os.environ if environ is None else environ
@@ -589,7 +618,7 @@ def _apply_allreduce_ranges(tp: int, environ=None) -> bool:
         return False
     if any(k == "COLL_ALLREDUCE_ALGO" or (k.startswith("COLL_ALLREDUCE_") and k.endswith("_RANGE")) for k in env):
         return False
-    env.update(_TP4_ALLREDUCE_RANGES)
+    env.update(_allreduce_ranges(_AR_SPLIT_BYTES_BY_MODEL.get(model, _AR_SPLIT_BYTES)))
     return True
 
 

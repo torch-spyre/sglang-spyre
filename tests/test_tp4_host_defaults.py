@@ -12,6 +12,7 @@ from sglang_spyre_backend.platform import (  # noqa: E402
     _TP4_ALLREDUCE_RANGES,
     _apply_allreduce_ranges,
     _bind_to_card_numa_node,
+    _model_key,
 )
 
 
@@ -39,6 +40,47 @@ def test_ranges_left_to_the_user(env):
 def test_ranges_only_at_tp4(tp):
     env = {}
     assert not _apply_allreduce_ranges(tp, env) and env == {}
+
+
+def test_gemma4_26b_split_from_its_microbench():
+    env = {}
+    assert _apply_allreduce_ranges(4, env, model=("gemma4", 2816))
+    assert env["COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE"] == "2162688,inf"  # 384 x 2816 fp16 rows
+    for algo in ("PAIRWISEPOW2", "SELFLESS_ALLGATHERSUM", "BITREEBCAST", "LINEARBCAST", "GATHERSUMBCAST", "ALLGATHERSUM"):
+        assert env[f"COLL_ALLREDUCE_{algo}_RANGE"] == "0,2162687"
+    assert "COLL_ALLREDUCE_ALGO" not in env
+
+
+@pytest.mark.parametrize("model", [None, ("granite", 4096), ("gemma4", 2560)])
+def test_other_models_keep_the_4mib_split(model):
+    env = {}
+    assert _apply_allreduce_ranges(4, env, model=model)
+    assert env == _TP4_ALLREDUCE_RANGES
+
+
+def test_model_key_reads_the_text_config(monkeypatch):
+    import types
+
+    import transformers
+
+    cfg = types.SimpleNamespace(model_type="gemma4", text_config=types.SimpleNamespace(hidden_size=2816))
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: cfg)
+    assert _model_key(types.SimpleNamespace(model_path="m", revision=None)) == ("gemma4", 2816)
+    flat = types.SimpleNamespace(model_type="granite", hidden_size=4096, text_config=None)
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: flat)
+    assert _model_key(types.SimpleNamespace(model_path="m")) == ("granite", 4096)
+
+
+def test_model_key_unreadable_config_is_none(monkeypatch):
+    import types
+
+    import transformers
+
+    def boom(*a, **k):
+        raise OSError("no config")
+
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", boom)
+    assert _model_key(types.SimpleNamespace(model_path="m")) is None
 
 
 def _sysfs(tmp_path, card_nodes):
