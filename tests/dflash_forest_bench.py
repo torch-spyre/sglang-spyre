@@ -71,7 +71,7 @@ def main() -> None:
                    help="after the waves: N requests kept B in flight (a finished request is replaced at once), "
                         "aggregate tok/s = N x new / wall: serving throughput without the per-wave drain tail")
     p.add_argument("--logprobs", action="store_true")
-    p.add_argument("--bench", default="mmlu", choices=["mmlu", "realistic"],
+    p.add_argument("--bench", default="mmlu", choices=["mmlu", "realistic", "realistic16"],
                    help="realistic: tests/data/realistic_cases.json (HumanEval 0-4 + 5 SPEED-Bench first turns, chat-templated; batch_scaler SPAB K1). Sampling stays ignore_eos: the realistic spec-free reference makes 128 tokens on all 10")
     p.add_argument("--reference", type=Path)
     p.add_argument("--output", type=Path, required=True)
@@ -102,8 +102,9 @@ def main() -> None:
     import sglang as sgl
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    if args.bench == "realistic":
-        cases = json.loads((Path(__file__).parent / "data" / "realistic_cases.json").read_text())[: args.cases]
+    if args.bench in ("realistic", "realistic16"):
+        name = "realistic16_cases.json" if args.bench == "realistic16" else "realistic_cases.json"
+        cases = json.loads((Path(__file__).parent / "data" / name).read_text())[: args.cases]
     else:
         cases = load_cases(tokenizer)[: args.cases]
     engine_args = dict(

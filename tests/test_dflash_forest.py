@@ -497,6 +497,20 @@ def test_forest_b16_is_lossless(models, oracle, gdn):
         assert verifies > 0, "the delta-form forest did not run"
 
 
+@pytest.mark.parametrize("bs", [4, 8])
+def test_forest_chain_k1_node_is_lossless(models, bs):
+    """The batched DFlash2 chain baseline (blog 2026-12-16): K = 1 (every tree a chain of the block's top-1 tokens,
+    the upstream DFlash2 recipe's proposal) through the node-path GDN forest, at B = 4 and 8."""
+    target, draft = models
+    prompts = _prompts(bs=bs)
+    with _env(SPYRE_DFLASH_FOREST_K="1"):
+        want, got, sizes, worker, _ = _forest_run(target, draft, prompts, True, "node", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert max(sizes) == bs
+    print(f"\nchain K=1 B={bs}: {getattr(worker, 'forest_stats', None)}")
+
+
 def test_forest_b16_refill_joins_keep_drafter_width(models):
     """Refill: 6 requests join mid-decode (dead slots taken, no compaction). Token-equal, and the drafter is only
     ever seated at W = 16 (world 1, bucket 16), so serving compiles one drafter graph set."""

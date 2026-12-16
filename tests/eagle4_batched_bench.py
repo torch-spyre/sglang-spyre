@@ -90,6 +90,9 @@ def main() -> None:
     p.add_argument("--harness-config", default='{"mode": "serve"}')
     p.add_argument("--no-spec", action="store_true")
     p.add_argument("--logprobs", action="store_true")
+    p.add_argument("--bench", default="mmlu", choices=["mmlu", "realistic", "realistic16"],
+                   help="realistic / realistic16: tests/data/realistic_cases.json / realistic16_cases.json (HumanEval + "
+                        "SPEED-Bench, chat-templated); waves rotate through every item, every rotation warmed first")
     p.add_argument("--reference", type=Path, help="B=1 record (same stack, same --max-new-tokens) to compare texts")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
@@ -110,7 +113,11 @@ def main() -> None:
     import sglang as sgl
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    cases = load_cases(tokenizer)[: args.cases]
+    if args.bench in ("realistic", "realistic16"):
+        name = "realistic16_cases.json" if args.bench == "realistic16" else "realistic_cases.json"
+        cases = json.loads((Path(__file__).parent / "data" / name).read_text())[: args.cases]
+    else:
+        cases = load_cases(tokenizer)[: args.cases]
     # KV for max_b requests at the full context, plus the verify/draft span of each.
     engine_args = dict(
         model_path=args.model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
@@ -135,16 +142,29 @@ def main() -> None:
     per_b = []
     try:
         for b in sizes:
-            warm_wall, _ = loop.run_until_complete(_wave(engine, cases, b, args.max_new_tokens, args.logprobs))
+            # realistic benches: wave w starts at item w*b (dflash_forest_bench's rotation), so the waves cover every
+            # item; every distinct rotation is warmed first (its prompts sit at other batch indices: other shapes)
+            rotate = args.bench != "mmlu" and b < len(cases)
+            n_waves = max(args.waves, -(-len(cases) // b)) if rotate else args.waves
+            offsets = [(w * b) % len(cases) if rotate else 0 for w in range(n_waves)]
+            warm_wall = 0.0
+            for k in (sorted(set(offsets)) if rotate else [0]):
+                ww, _ = loop.run_until_complete(_wave(engine, cases[k:] + cases[:k], b, args.max_new_tokens,
+                                                      args.logprobs))
+                warm_wall += ww
             mark = len(_rounds(round_log))
             waves = []
-            for _ in range(args.waves):
-                wall, done = loop.run_until_complete(_wave(engine, cases, b, args.max_new_tokens, args.logprobs))
+            for w in range(n_waves):
+                k = offsets[w]
+                wall, done = loop.run_until_complete(_wave(engine, cases[k:] + cases[:k], b, args.max_new_tokens,
+                                                           args.logprobs))
                 reqs = []
                 for i, case, out, lat in done:
                     text = out["text"]
                     row = dict(req=i, subject=case["subject"], latency_s=lat, tok_s=args.max_new_tokens / lat,
                                text=text, output_ids=out.get("output_ids"))
+                    if args.logprobs:
+                        row["meta_info_logprobs"] = out.get("meta_info", {}).get("output_top_logprobs")
                     if ref is not None and case["prompt_sha256"] in ref:
                         row.update(_compare(out, ref[case["prompt_sha256"]]))
                     reqs.append(row)
