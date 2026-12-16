@@ -423,13 +423,16 @@ def install_gdn_forest() -> None:
 
     orig_commit = gd.DeviceGDNStates.commit_batch
 
-    def commit_batch(self, slots, steps, src_rows=None):
+    def commit_batch(self, slots, steps, src_rows=None, track_slots=None, track_steps=None):
         delta = [isinstance(v, gd.BatchPending) and isinstance(v.states, gtd.DeltaPending)
                  for v in self.pending.values()]
         if not any(delta):
-            return orig_commit(self, slots, steps, src_rows)
+            return orig_commit(self, slots, steps, src_rows, track_slots, track_steps)
         if not all(delta):
             raise RuntimeError("Spyre GDN forest: a verify mixed delta and node layers")
+        if track_slots is not None and any(t >= 0 and d >= 0 for t, d in zip(track_slots, track_steps)):
+            # split_commit picks one accepted row per request; a track row would need a second pick
+            raise NotImplementedError("Spyre GDN radix track with the B>1 delta forest commit")
         src_rows = list(range(len(steps))) if src_rows is None else list(src_rows)
         shadow, keep = shadow_enabled(), shadow_keep()
         if shadow:
