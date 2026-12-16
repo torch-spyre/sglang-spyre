@@ -420,8 +420,10 @@ _BUCKET = [0]  # the forest's request bucket (max_running_requests): every delta
 def install_gdn_forest() -> None:
     """``SPYRE_GDN_TREE_DELTA=1`` at B > 1: route ``SpyreGDNAttnBackend._verify_device``'s batch branch to
     ``DeltaTreeRunner.tree_verify_batch`` and ``DeviceGDNStates.commit_batch`` of a delta forest to
-    ``DeltaPending.commit_rows`` (all requests in one commit graph per layer). Batch 1 and every other path are
-    unchanged (they run the owners' code). Idempotent."""
+    ``DeltaPending.commit_rows`` (all requests in one commit graph per layer). With ``SPYRE_GDN_TREE_DELTA_DEFER=1``
+    the B > 1 verify is ``DeltaTreeRunner.tree_verify_deferred`` (the previous accept folded in; accept in
+    ``commit_device_verify`` -> ``accept_batch``), and a deferred commit whose batch no longer matches is materialized
+    first. Batch 1 and every other path are unchanged (they run the owners' code). Idempotent."""
     if _GDN_INSTALLED[0]:
         return
     from sglang_spyre_backend import gdn_backend as gb
@@ -435,7 +437,18 @@ def install_gdn_forest() -> None:
         t = step.draft_token_num
         nreq = len(step.slots)
         deferred = getattr(gb, "gdn_delta_deferred", lambda: False)()
-        if (gtd.delta_enabled() and not deferred and nreq > 1 and step.parents is not None
+        if (deferred and self.dev_states is not None and gtd.runner().has_deferred(p.layer_id)
+                and (nreq > 1 or step.parents is not None)):
+            # the batch changed since the deferred accept (a request finished / joined, B -> 1): land that commit
+            # now (one commit graph for this layer), then this verify starts from the null fold
+            want = list(step.slots)
+            b_ = request_bucket(nreq) if nreq > 1 else 0
+            if b_ and nreq < b_:
+                want += [want[0]] * (b_ - nreq)
+            dp_prev = gtd.runner()._deferred[p.layer_id][0]
+            if tuple(int(s) for s in want) != dp_prev.slots:
+                gtd.runner().materialize(self.dev_states, [p.layer_id])
+        if (gtd.delta_enabled() and nreq > 1 and step.parents is not None
                 and min(step.slots) >= 0 and qkvz.shape[0] >= nreq * t):
             parents = [list(map(int, q)) for q in step.parents]
             check_parent_first(parents)
@@ -462,8 +475,14 @@ def install_gdn_forest() -> None:
                                        "device (eager cat)", rows, need)
                     qkvz = torch.cat([qkvz, qkvz[: 1].expand(need - rows, -1)], dim=0)
                     ba = torch.cat([ba, ba[: 1].expand(need - rows, -1)], dim=0)
-            y = gtd.runner().tree_verify_batch(self.dev_states, p.layer_id, dev_params, slots, starts,
-                                               qkvz, ba, parents, conv_pool, ssm_pool)
+            if deferred:
+                # SPYRE_GDN_TREE_DELTA_DEFER=1 at B > 1 (checker 2026-12-16): the previous round's accepted commit
+                # folds into this verify (fold2 / SPLIT3 fold3); the null fold after a decode / prefill / batch change
+                y = gtd.runner().tree_verify_deferred(self.dev_states, p.layer_id, dev_params, slots, qkvz, ba,
+                                                      parents, conv_pool, ssm_pool)
+            else:
+                y = gtd.runner().tree_verify_batch(self.dev_states, p.layer_id, dev_params, slots, starts,
+                                                   qkvz, ba, parents, conv_pool, ssm_pool)
             return y[:rows] if y.shape[0] > rows else y
         return orig_verify(self, p, dev_params, qkvz, ba)
 
@@ -484,6 +503,8 @@ def install_gdn_forest() -> None:
         if shadow:
             shadow_flush("access")  # an older stash (none in the forest's order) lands before this commit
         stash, kept = [], 0
+        # SPYRE_GDN_DELTA_COMMIT_LAYERS > 1 (no shadow, no split commit): several layers per commit launch
+        many = [] if (gtd.commit_layers() > 1 and not shadow and os.environ.get(SPLIT_COMMIT_ENV, "0") != "1") else None
         for layer_id, pend in self.pending.items():
             dp = pend.states
             reqs, st, sl = [], [], []
@@ -501,9 +522,17 @@ def install_gdn_forest() -> None:
                 stash.append((layer_id, dp, reqs, st, sl))  # SPYRE_DFLASH_FOREST_COMMIT_SHADOW: launched later
                 continue
             kept += 1
+            if many is not None:
+                many.append((layer_id, dp, reqs, st, sl))
+                continue
             outs = split_commit(dp, reqs, st)  # one graph, or short paths + a picked long-path subset
             for slot, r in zip(sl, reqs):
                 self.entries[(layer_id, slot)] = outs[r]
+        if many:
+            res = gtd.runner().commit_many([(dp, reqs, st) for _, dp, reqs, st, _ in many])
+            for (layer_id, _, reqs, _, sl), outs in zip(many, res):
+                for slot, r in zip(sl, reqs):
+                    self.entries[(layer_id, slot)] = outs[r]
         self.pending.clear()
         if stash:
             shadow_put(self, stash)

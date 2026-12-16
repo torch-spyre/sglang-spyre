@@ -420,6 +420,11 @@ GDN_MODES = {
                    SPYRE_GDN_TREE_DELTA_SPLIT3="0"),  # fold2 again in the same process (state-carryover check)
     "fold3": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="1",
                   SPYRE_GDN_TREE_DELTA_SPLIT3="1"),
+    # checker forms (2026-12-16): delta3 + the commit without the k scratch (KREC), + several layers per commit launch
+    "delta3k": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="0",
+                    SPYRE_GDN_TREE_DELTA_SPLIT3="1", SPYRE_GDN_DELTA_COMMIT_KREC="1"),
+    "delta3kl": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="0",
+                     SPYRE_GDN_TREE_DELTA_SPLIT3="1", SPYRE_GDN_DELTA_COMMIT_KREC="1", SPYRE_GDN_DELTA_COMMIT_LAYERS="8"),
 }
 
 
@@ -467,7 +472,7 @@ def _null_ctx():
     yield None
 
 
-# (B > 1 with SPYRE_GDN_TREE_DELTA_DEFER=1 runs the node forest: dflash_forest routes only the non-deferred delta form)
+# (B > 1 with SPYRE_GDN_TREE_DELTA_DEFER=1: the deferred fold through the forest hook, test_forest_checker_forms_lossless)
 @pytest.mark.parametrize("gdn", ["node", "delta", "delta3"])
 @pytest.mark.parametrize("oracle", [False, True])
 def test_forest_b16_is_lossless(models, oracle, gdn):
@@ -495,6 +500,33 @@ def test_forest_b16_is_lossless(models, oracle, gdn):
         assert sizes_seen <= {1, 2, 4, 8, 16}, f"a draining batch built per-B delta graphs: {sorted(sizes_seen)}"
     if gdn in ("fold2", "fold3"):
         assert verifies > 0, "the delta-form forest did not run"
+
+
+@pytest.mark.parametrize("gdn", ["delta3k", "delta3kl", "fold2", "fold3"])
+@pytest.mark.parametrize("bs", [1, 4, 8])
+def test_forest_checker_forms_lossless(models, bs, gdn):
+    """Checker forms (2026-12-16) token-equal to spec-free at B = 1, 4, 8 (oracle drafts, so paths get accepted):
+    KREC commit, KREC + 8 layers per commit launch, and the deferred fold (fold2 / SPLIT3 fold3), which at B > 1 now
+    runs through the forest's delta hook (tree_verify_deferred + accept_batch) instead of the node forest."""
+    from sglang_spyre_backend import gdn_tree_delta as gtd
+
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, gdn, bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free: {[(got[i], want[i]) for i in bad[:2]]}"
+    assert max(sizes) == bs
+    run = gtd.runner()
+    sizes_seen = {len(k[3]) for k in run._plans if len(k) > 3 and isinstance(k[3], tuple)}
+    assert sizes_seen <= {1, 2, 4, 8, 16}, f"per-B delta graphs: {sorted(sizes_seen)}"
+    if gdn.startswith("fold"):
+        assert run.deferred_verifies > 0, "the deferred fold did not run"
+        if bs > 1:
+            assert run.batch_accepts > 0, "no B > 1 accept was deferred into a fold"
+    else:
+        assert verifies > 0 and commits > 0, "the delta forest did not run"
+    print(f"\nchecker {gdn} B={bs}: verifies {verifies} commits {commits} deferred {run.deferred_verifies} "
+          f"batch accepts {run.batch_accepts} materialized {run.materialized} fold forms {dict(gtd.FOLD_FORMS)} stats {getattr(worker, 'forest_stats', None)}")
 
 
 @pytest.mark.parametrize("bs", [4, 8])

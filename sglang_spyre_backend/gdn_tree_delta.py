@@ -512,6 +512,25 @@ def _kq_front(qkvz, lagsel, x_head, cdt, taps_hi, taps_lo, nreq, width, hk, hv, 
     return (*dev._split_in_graph(k), *dev._split_in_graph(q))
 
 
+def _prod_hilo_batched(k, q, prev_roots, eye_v, nreq, width, chunk):
+    """B > 1 products as fp16 hi/lo ``(u_hi, u_lo, sq_hi, sq_lo)`` ``[N, HV, Dv]``.
+
+    2026-12-16, torch-spyre 57f6bd95: the fp32 torch.stack of the per-request products does not lower ("writers of buf
+    store mixed element arrangements ['DL16_TO_FP32', 'STANDARD']"). Split each request's products to fp16 hi/lo
+    first and concatenate the fp16 halves: the same elementwise values in the same row order as splitting the stacked
+    tensor (bit-identical on the host), no mixed-arrangement fp32 buffer."""
+    hv = k.shape[2]
+    eye = eye_v.to(torch.float32)
+    parts = [[], [], [], []]
+    for b in range(nreq):
+        u_b, sq_b = _root_products(k[b:b + 1], q[b:b + 1], prev_roots[3 * b: 3 * b + 3], eye, 1, width, chunk)
+        dv = u_b.shape[-1]
+        for i, t in enumerate((*dev._split_in_graph(u_b.reshape(width, hv, dv)),
+                               *dev._split_in_graph(sq_b.reshape(width, hv, dv)))):
+            parts[i].append(t)
+    return tuple(torch.cat(t, 0) for t in parts)
+
+
 def tree_delta_prod_graph(k_hi, k_lo, q_hi, q_lo, prev_roots, eye_v, nreq: int, width: int):
     """Graph 2: ``(u_hi, u_lo, sq_hi, sq_lo)`` ``[N, HV, Dv]``: ``S k`` / ``S q`` on ``prev_roots`` (one chunk of W rows
     per request: the products stay in LX only in a graph of their own)."""
@@ -520,20 +539,7 @@ def tree_delta_prod_graph(k_hi, k_lo, q_hi, q_lo, prev_roots, eye_v, nreq: int, 
     k = dev.join_hilo(k_hi, k_lo).reshape(nreq, width, hv, dk)
     q = dev.join_hilo(q_hi, q_lo).reshape(nreq, width, hv, dk)
     if nreq > 1:
-        # B > 1 (2026-12-16, torch-spyre 57f6bd95): the fp32 torch.stack of the per-request products does not lower
-        # ("writers of buf store mixed element arrangements ['DL16_TO_FP32', 'STANDARD']"). Split each request's
-        # products to fp16 hi/lo first and concatenate the fp16 halves: the same elementwise values in the same row
-        # order as splitting the stacked tensor (bit-identical on the host), no mixed-arrangement fp32 buffer.
-        eye = eye_v.to(torch.float32)
-        parts = [[], [], [], []]
-        for b in range(nreq):
-            u_b, sq_b = _root_products(k[b:b + 1], q[b:b + 1], prev_roots[3 * b: 3 * b + 3], eye, 1, width,
-                                       _prod_chunk(width))
-            dv = u_b.shape[-1]
-            for i, t in enumerate((*dev._split_in_graph(u_b.reshape(width, hv, dv)),
-                                   *dev._split_in_graph(sq_b.reshape(width, hv, dv)))):
-                parts[i].append(t)
-        return tuple(torch.cat(t, 0) for t in parts)
+        return _prod_hilo_batched(k, q, prev_roots, eye_v, nreq, width, _prod_chunk(width))
     u, sq = _root_products(k, q, prev_roots, eye_v.to(torch.float32), nreq, width, _prod_chunk(width))
     dv = u.shape[-1]
     return (*dev._split_in_graph(u.reshape(n, hv, dv)), *dev._split_in_graph(sq.reshape(n, hv, dv)))
@@ -560,6 +566,106 @@ def tree_delta_commit_chunk_graph(qkvz, pathsel, lastsel, basesel, convsel, d_hi
     x_ext, dp, kp, coef, gam = _commit_terms(qkvz, pathsel, lastsel, d_hi, d_lo, k_hi, k_lo, g_hi, g_lo, eye_v,
                                              roots, nreq, hk, hv, dk, dv, basesel=basesel)
     return _commit_outputs(x_ext, convsel, roots, dp, kp, coef, gam, eye_v, nreq)
+
+
+def commit_krec_enabled() -> bool:
+    """``SPYRE_GDN_DELTA_COMMIT_KREC=1`` (checker 2026-12-16, default off until card-validated): the commit graph
+    recomputes its accepted path's k rows from the kept ``qkvz`` and the roots' conv rows (the verify front's exact op
+    order, :func:`_kq_front`) instead of reading the verify's k scratch. The k scratch is the only commit input in a
+    non-upload device layout (FP32_TO_DL16, GDN_DELTA_COMMIT_LAYOUTS 2026-12-14/16), so with KREC the canonical-layout
+    mode copies nothing: -2 eager device copies per layer per round (96 / round on 48 GDN layers)."""
+    return os.environ.get("SPYRE_GDN_DELTA_COMMIT_KREC", "0") == "1"
+
+
+def make_commit_ksel(plan: "DeltaPlan", cp: "CommitPlan", dtype=torch.float16) -> torch.Tensor:
+    """``[(KM1+1) * B * D, 3B + N]`` one-hot picks over ``X_ext = [conv rows | x rows]`` for :func:`tree_delta_commit_krec_graph`:
+    block 0 row ``b*D + d`` = request ``b``'s path row ``d`` itself, block ``l`` (1..3) = its lag-``l`` row (the verify's
+    ``lagsel`` row). Padded path slots are zero rows (k = 0 there, and their ``d`` pick is zero anyway)."""
+    nreq, w, n = plan.nreq, plan.width, plan.rows
+    depth = cp.depth
+    bd = nreq * depth
+    ksel = torch.zeros((KM1 + 1) * bd, KM1 * nreq + n, dtype=dtype)
+    ps = cp.pathsel.reshape(nreq, depth, w)
+    lag = plan.lagsel
+    for b in range(nreq):
+        for d in range(depth):
+            hit = torch.nonzero(ps[b, d]).flatten()
+            if hit.numel() == 0:
+                continue
+            j = int(hit[0])
+            ksel[b * depth + d, KM1 * nreq + b * w + j] = 1
+            for l_ in range(1, KM1 + 1):
+                ksel[l_ * bd + b * depth + d] = lag[(l_ - 1) * n + b * w + j].to(dtype)
+    return ksel
+
+
+def _commit_kpath(x_ext, ksel, taps_hi, taps_lo, nreq, depth, hk, hv, dk):
+    """``[B, D, HV, Dk]`` path k rows recomputed exactly as :func:`_kq_front` computes them (fp32 conv over the
+    one-hot picks, silu, l2norm, head repeat), on the key columns only (elementwise ops: same values)."""
+    f32 = torch.float32
+    key_dim = hk * dk
+    taps = dev.join_hilo(taps_hi, taps_lo)[:, key_dim: 2 * key_dim]
+    bd = nreq * depth
+    pick = torch.matmul(ksel.to(x_ext.dtype), x_ext[:, key_dim: 2 * key_dim])  # [(KM1+1) BD, key_dim]
+    acc = pick[:bd].to(f32) * taps[KM1]
+    for l_ in range(1, KM1 + 1):
+        acc = acc + pick[l_ * bd:(l_ + 1) * bd].to(f32) * taps[KM1 - l_]
+    k = dev._l2norm(dev._silu(acc).reshape(bd, hk, dk))
+    return dev._repeat_heads(k, hv // hk).reshape(nreq, depth, hv, dk)
+
+
+def tree_delta_commit_krec_graph(qkvz, pathsel, lastsel, convsel, ksel, d_hi, d_lo, g_hi, g_lo, taps_hi, taps_lo,
+                                 eye_v, roots, nreq: int, depth: int, hk: int, hv: int, dk: int, dv: int):
+    """:func:`tree_delta_commit_graph` without the k scratch (``SPYRE_GDN_DELTA_COMMIT_KREC=1``): the path k rows come
+    from :func:`_commit_kpath`. Same outputs ``[conv, hi, lo]`` per request."""
+    f32 = torch.float32
+    w_ = pathsel.shape[2]
+    n = nreq * w_
+    eye = eye_v.to(f32)
+    conv_dim = 2 * hk * dk + hv * dv
+    convs = [roots[3 * b] for b in range(nreq)]
+    cdt = convs[0].dtype
+    x_ext = torch.cat([c[0] for c in convs] + [qkvz[:n, :conv_dim].to(cdt)], dim=0)
+    psel, lsel = pathsel.to(f32), lastsel.to(f32)
+
+    def rows(hi, lo):
+        return dev.join_hilo(hi, lo).reshape(nreq, w_, hv, hi.shape[-1])
+
+    gr = rows(g_hi, g_lo)
+    dp = (psel * rows(d_hi, d_lo).unsqueeze(1)).sum(2)
+    kp = _commit_kpath(x_ext, ksel, taps_hi, taps_lo, nreq, depth, hk, hv, dk)
+    gp = _lane0((psel * gr.unsqueeze(1)).sum(2), eye)
+    gl = _lane0((lsel * gr).sum(1), eye)
+    coef = dev._exp_nonpos(torch.clamp(gl.unsqueeze(1) - gp, max=0.0))
+    gam = dev._exp_nonpos(gl).unsqueeze(-1)
+    return _commit_outputs(x_ext, convsel, roots, dp, kp, coef, gam, eye_v, nreq)
+
+
+def commit_layers() -> int:
+    """``SPYRE_GDN_DELTA_COMMIT_LAYERS=L`` (checker 2026-12-16, default 1): the post-accept commits of up to L
+    consecutive same-shape GDN layers run as ONE graph launch (:func:`tree_delta_commit_multi_graph`): the per-layer
+    commit is dominated by fixed per-launch cost, not math (bs1 ~1.7 ms/layer vs ~0.8 ms for all 3 verify graphs)."""
+    v = int(os.environ.get("SPYRE_GDN_DELTA_COMMIT_LAYERS", "1") or 1)
+    if v < 1:
+        raise ValueError(f"SPYRE_GDN_DELTA_COMMIT_LAYERS={v}: expected >= 1")
+    return v
+
+
+def tree_delta_commit_multi_graph(per_layer, nreq: int, depth: int, hk: int, hv: int, dk: int, dv: int):
+    """L layers' :func:`tree_delta_commit_graph` in one graph: ``per_layer[i]`` = layer i's positional inputs (up to
+    ``roots``). Independent subgraphs, outputs concatenated in layer order (``[conv, hi, lo] * B`` per layer)."""
+    outs = []
+    for a in per_layer:
+        outs += tree_delta_commit_graph(*a, nreq, depth, hk, hv, dk, dv)
+    return outs
+
+
+def tree_delta_commit_krec_multi_graph(per_layer, nreq: int, depth: int, hk: int, hv: int, dk: int, dv: int):
+    """:func:`tree_delta_commit_multi_graph` of :func:`tree_delta_commit_krec_graph`."""
+    outs = []
+    for a in per_layer:
+        outs += tree_delta_commit_krec_graph(*a, nreq, depth, hk, hv, dk, dv)
+    return outs
 
 
 def commit_chunk() -> int:
@@ -799,6 +905,8 @@ def _g3_prod_graph(k_hi, k_lo, q_hi, q_lo, prev_roots, eye_v, nreq: int, width: 
     n = nreq * width
     k = dev.join_hilo(k_hi, k_lo).reshape(nreq, width, hv, dk)
     q = dev.join_hilo(q_hi, q_lo).reshape(nreq, width, hv, dk)
+    if nreq > 1:  # B > 1: tree_delta_prod_graph's per-request fp16 hi/lo concat (no mixed-arrangement fp32 stack)
+        return _prod_hilo_batched(k, q, prev_roots, eye_v, nreq, width, width)
     u, sq = _root_products(k, q, prev_roots, eye_v.to(torch.float32), nreq, width, width)
     dv = u.shape[-1]
     return (*dev._split_in_graph(u.reshape(n, hv, dv)), *dev._split_in_graph(sq.reshape(n, hv, dv)))
@@ -1105,6 +1213,8 @@ class DeltaTreeRunner:
         self.verifies = 0
         self.commits = 0
         self.deferred_verifies = 0
+        self.batch_accepts = 0  # B > 1 accepts deferred into the next fold (accept_batch)
+        self.materialized = 0  # deferred commits run as commit graphs (materialize)
         # commit depth bucket of the folded commit: None = the accepted path's pow2 bucket (graph variants 1/2/4/8),
         # an int = one fixed bucket (one graph per (B, W, W_prev); the update work grows with it)
         self.fold_depth: Optional[int] = None
@@ -1117,7 +1227,8 @@ class DeltaTreeRunner:
     def _fn(self, store, which, tag):
         eager = self.eager if self.eager is not None else store.device.type == "cpu"
         fn = {"verify": tree_delta_verify3 if split3_enabled() else _VERIFY_KEEP, "commit": tree_delta_commit_graph,
-              "commit_chunk": tree_delta_commit_chunk_graph,
+              "commit_chunk": tree_delta_commit_chunk_graph, "commit_krec": tree_delta_commit_krec_graph,
+              "commit_multi": tree_delta_commit_multi_graph, "commit_krec_multi": tree_delta_commit_krec_multi_graph,
               "deferred": _DEFERRED_KEEP, "fold2": tree_delta_fold3 if split3_enabled() else _FOLD_KEEP,
               "fold2g3": tree_delta_fold3_g3}[which]
         return fn if eager else _compile(fn, tag)
@@ -1210,35 +1321,45 @@ class DeltaTreeRunner:
             hit = self._cplans[key] = (cp, tuple(t.to(store.device) for t in (cp.pathsel, cp.lastsel, cp.convsel)))
         return hit
 
-    def _commit(self, pend: DeltaPending, steps, full):
-        if commit_chunk() and _device_plan() is None:
-            return self._commit_chunked(pend, steps, full, commit_chunk())
+    def _commit_prep(self, pend: DeltaPending, steps):
+        """Everything one layer's commit launch needs: ``(which, tag, args, static, build)`` (``build``: the self-test
+        reference builder, None without a kept ``ba``)."""
         store, plan = pend.store, pend.plan
         # fold_depth set: one commit graph per width (no per-accept depth buckets compiling mid-run)
         cp, consts = self._commit_plan(pend, steps, self.fold_depth)
         p, tensors = pend.params
         eye_v = tensors[7]
         flat = [t for rt in pend.roots for t in rt]
-        tag = f"c{plan.nreq}x{plan.width}d{cp.depth}s{getattr(pend, 'src', 'V1')}"
+        krec = commit_krec_enabled() and _device_plan() is None  # STF-R: device selectors, no host ksel
+        tag = f"c{plan.nreq}x{plan.width}d{cp.depth}s{getattr(pend, 'src', 'V1')}" + ("K" if krec else "")
         # canonical-layout commit inputs (canon_commit_mode): its own tag, so it never shares a compiled object or a
         # seed-map entry with the raw-layout form (the tag depends on the env only: identical on every rank)
         mode = canon_commit_mode()
         if mode != "0":
             tag += "C" if mode == "1" else "Ca"
-        qkvz_in, *rest = canon_commit_inputs([pend.qkvz, *pend.scratch, *flat], tag)
-        scratch_in, flat_in = rest[:len(pend.scratch)], rest[len(pend.scratch):]
+        scratch = list(pend.scratch)
+        if krec:
+            scratch = scratch[0:2] + scratch[4:6]  # d, g only: the k rows are recomputed in the graph
+        qkvz_in, *rest = canon_commit_inputs([pend.qkvz, *scratch, *flat], tag)
+        scratch_in, flat_in = rest[:len(scratch)], rest[len(scratch):]
         static = (p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim, p.norm_eps)
-        ref = None
+        if krec:
+            kkey = ("ksel", id(consts[0]))
+            hit = self._cplans.get(kkey)
+            if hit is None or hit[0] is not consts[0]:
+                hit = self._cplans[kkey] = (consts[0], make_commit_ksel(plan, cp, plan.lagsel.dtype).to(store.device))
+            args = (qkvz_in, *consts, hit[1], *scratch_in, tensors[0], tensors[1], eye_v, flat_in)
+        else:
+            args = (qkvz_in, *consts, *scratch_in, eye_v, flat_in)
+        build = None
         if pend.ba is not None:
             def build():
                 _, st = _node_forest(store, tensors, static, pend.roots, pend.qkvz, pend.ba, plan.parents)
                 return [st[b * plan.width + int(s)] for b, s in enumerate(steps)]
+        return ("commit_krec" if krec else "commit"), tag, args, \
+            (plan.nreq, cp.depth, p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim), build
 
-            ref = spyre_selftest.reference(build, lambda out, refs: _state_pairs(out, refs))
-        with ref if ref is not None else contextlib.nullcontext():
-            outs = self._fn(store, "commit", tag)(qkvz_in, *consts, *scratch_in, eye_v, flat_in, plan.nreq,
-                                                  cp.depth, p.num_k_heads, p.num_v_heads, p.head_k_dim, p.head_v_dim)
-        self.commits += 1
+    def _commit_result(self, pend, outs, full):
         res = []
         for b, s in enumerate(full):
             if s >= 0 and os.environ.get("SPYRE_GDN_DELTA_CLONE_COMMIT", "0") == "1":
@@ -1249,6 +1370,69 @@ class DeltaTreeRunner:
             res.append(tuple(outs[3 * b: 3 * b + 3]) if s >= 0 else pend.roots[b])
         return res
 
+    def commit_many(self, items):
+        """Commits of several layers (``items``: ``[(DeltaPending, reqs, steps)]``, :meth:`DeltaPending.commit_rows`
+        arguments) with ``SPYRE_GDN_DELTA_COMMIT_LAYERS=L`` consecutive same-shape layers per launch
+        (:func:`tree_delta_commit_multi_graph`). Returns each item's ``commit_rows`` result. L = 1 (default), the
+        chunked commit, or STF-R: one launch per layer, unchanged."""
+        fulls = []
+        for pend, reqs, steps in items:
+            full = [-1] * pend.plan.nreq
+            for r, s in zip(reqs, steps):
+                full[r] = int(s)
+            fulls.append(full)
+        lay = commit_layers()
+        if lay <= 1 or commit_chunk() or _device_plan() is not None:
+            return [self._commit(pend, [s if s >= 0 else 0 for s in full], full)
+                    for (pend, _, _), full in zip(items, fulls)]
+        preps = [self._commit_prep(pend, [s if s >= 0 else 0 for s in full]) for (pend, _, _), full in zip(items, fulls)]
+        out = [None] * len(items)
+        i = 0
+        while i < len(items):
+            j = i + 1
+            while j < len(items) and j - i < lay and preps[j][:2] == preps[i][:2] and preps[j][3] == preps[i][3]:
+                j += 1
+            if j - i == 1:
+                out[i] = self._commit(items[i][0], [s if s >= 0 else 0 for s in fulls[i]], fulls[i])
+                i = j
+                continue
+            which, tag, _, static, _ = preps[i]
+            group = list(range(i, j))
+            builds = [preps[k][4] for k in group]
+            ref = None
+            if all(b is not None for b in builds):
+                def build(builds=builds):
+                    return [b() for b in builds]
+
+                def pairs(outs, refs, nreq=static[0], group=group):
+                    res = []
+                    for g, r in enumerate(refs):
+                        res += [(f"L{group[g]}{name}", *rest)
+                                for name, *rest in _state_pairs(outs[3 * nreq * g: 3 * nreq * (g + 1)], r)]
+                    return res
+
+                ref = spyre_selftest.reference(build, pairs)
+            with ref if ref is not None else contextlib.nullcontext():
+                outs = self._fn(items[i][0].store, which + "_multi", f"{tag}L{j - i}")(
+                    [list(preps[k][2]) for k in group], *static)
+            self.commits += 1
+            nreq = static[0]
+            for g, k in enumerate(group):
+                out[k] = self._commit_result(items[k][0], outs[3 * nreq * g: 3 * nreq * (g + 1)], fulls[k])
+            i = j
+        return out
+
+    def _commit(self, pend: DeltaPending, steps, full):
+        if commit_chunk() and _device_plan() is None:
+            return self._commit_chunked(pend, steps, full, commit_chunk())
+        which, tag, args, static, build = self._commit_prep(pend, steps)
+        ref = None
+        if build is not None:
+            ref = spyre_selftest.reference(build, lambda out, refs: _state_pairs(out, refs))
+        with ref if ref is not None else contextlib.nullcontext():
+            outs = self._fn(pend.store, which, tag)(*args, *static)
+        self.commits += 1
+        return self._commit_result(pend, outs, full)
 
     def _commit_chunked(self, pend: DeltaPending, steps, full, chunk: int):
         """:meth:`_commit` as ceil(path / ``chunk``) launches of the depth-``chunk`` chunk graph, each on the previous
@@ -1326,6 +1510,40 @@ class DeltaTreeRunner:
                 store.entries.pop((layer_id, s), None)
         store.pending.clear()
 
+    def accept_batch(self, store, slots, steps, src_rows=None) -> bool:
+        """:meth:`accept` for a B > 1 forest (``BatchPending`` of a delta verify, maybe padded to a request bucket):
+        ``slots[k]`` took request ``src_rows[k]``'s (default ``k``) row ``steps[k]`` (``commit_batch`` semantics).
+        Padded dummy requests (a repeat of an earlier request's slot) accept row 0: their committed state is never
+        stored (deduplicated writes) and their outputs are discarded. False, with nothing changed, when a live
+        request has no accepted row (the caller commits now instead: the deferred fold commits every request)."""
+        src_rows = list(range(len(steps))) if src_rows is None else list(src_rows)
+        plans = []
+        for layer_id, pend in store.pending.items():
+            if not (isinstance(pend, dev.BatchPending) and isinstance(pend.states, DeltaPending)):
+                return False
+            dp = pend.states
+            full = [None] * dp.plan.nreq
+            for slot, step, r in zip(slots, steps, src_rows):
+                if slot < 0 or step < 0 or not 0 <= r < len(pend.slots):
+                    continue
+                if int(pend.slots[r]) != int(slot):
+                    return False
+                full[r] = int(step)
+            seen = set()
+            for r, s in enumerate(dp.slots):
+                if s in seen and full[r] is None:
+                    full[r] = 0  # padded dummy request
+                seen.add(s)
+            if any(x is None for x in full):
+                return False
+            plans.append(full)
+        if not plans or any(p != plans[0] for p in plans):
+            return False
+        dp0 = next(iter(store.pending.values())).states
+        self.accept(store, dp0.slots, plans[0])
+        self.batch_accepts += 1
+        return True
+
     def prewarm_commits(self) -> int:
         """Compile the commit graph (materialize's) of every deferred layer's verify width, by running it on that
         layer's own pending tensors and discarding the result: nothing in the store changes. SPYRE_DFLASH_ADAPTIVE
@@ -1349,7 +1567,12 @@ class DeltaTreeRunner:
             if hit is None:
                 continue
             dp, steps = hit
+            self.materialized += 1
+            seen = set()
             for s, st in zip(dp.slots, dp.commit_rows(list(range(dp.plan.nreq)), steps)):
+                if s in seen:
+                    continue  # padded dummy request (repeats a live slot): its state is discarded
+                seen.add(s)
                 store.entries[(layer_id, s)] = st
 
     def _null_pending(self, store, layer_id, host_params, slots, qkvz, parents_list, width, conv_pool, ssm_pool):
@@ -1439,6 +1662,16 @@ class DeltaTreeRunner:
                             tag = "G3" + tag
                         else:
                             tag = "G3" + _form_suffix() + tag  # split forms: own compiled cache + seed-map keys
+                        if plan.nreq > 1:
+                            tag += "h"  # B > 1 products graph: per-request fp16 hi/lo concat (_g3_prod_graph), own seeds
+                    # canonical-layout inputs for the folded commit too (canon_commit_mode; f01a131 on finish/spec-pf3):
+                    # the previous round's scratch k arrives FP32_TO_DL16-arranged from its verify graph (pf2
+                    # 2026-12-14 capture), the arrangement the 57f6bd95 d8 commit lowering reads wrong
+                    prev_q, prev_scr = dp.qkvz, list(dp.scratch)
+                    if canon_commit_mode() != "0":
+                        tag += "C" if canon_commit_mode() == "1" else "Ca"
+                        prev_q, *rest = canon_commit_inputs([dp.qkvz, *dp.scratch, *prev_flat], tag)
+                        prev_scr, prev_flat = rest[:len(dp.scratch)], rest[len(dp.scratch):]
                     vconsts = consts
                     if form == "fold2" and stf_plan is not None and stf_plan.fold_lagsel is not None:
                         vconsts = (stf_plan.fold_lagsel,) + tuple(consts[1:])  # STF-R: composed on the card
@@ -1469,7 +1702,7 @@ class DeltaTreeRunner:
                             build, lambda out, rd: [("y", out[0][:rows], rd[0][:rows])] + _state_pairs(out[7:-2], rd[1])
                             + _scratch_pairs(out, out[7:-2], rd[2], plan, tensors[7], static))
                     with ref if ref is not None else contextlib.nullcontext():
-                        outs = self._fn(store, which, tag)(qkvz, ba, *vconsts, dp.qkvz, *cconsts, list(dp.scratch),
+                        outs = self._fn(store, which, tag)(qkvz, ba, *vconsts, prev_q, *cconsts, prev_scr,
                                                           prev_flat, list(tensors), plan.nreq, plan.width, self.chunk,
                                                           depth, *static)
                     FOLD_DEPTHS[depth] = FOLD_DEPTHS.get(depth, 0) + 1
@@ -1487,7 +1720,11 @@ class DeltaTreeRunner:
                     depth *= 2
             y, scratch, flat, keep, keep_ba = outs[0], list(outs[1:7]), outs[7:-2], outs[-2], outs[-1]
             roots = [tuple(flat[3 * b: 3 * b + 3]) for b in range(plan.nreq)]
+            seen = set()
             for s, rt in zip(slots, roots):
+                if int(s) in seen:
+                    continue  # a padded dummy request on a live request's slot (dflash_forest request_bucket)
+                seen.add(int(s))
                 store.entries[(layer_id, int(s))] = rt
             self.deferred_verifies += 1
             store.tree_verifies += 1
@@ -1500,6 +1737,29 @@ class DeltaTreeRunner:
                                                        tuple(i * width for i in range(len(slots))),
                                                        tuple(len(q) for q in parents_list), pend)
         return y
+
+
+def commit_bs1_layers(store, slot: int, step: int) -> bool:
+    """``DeviceGDNStates.commit`` of a batch-1 delta verify through :meth:`DeltaTreeRunner.commit_many` (several layers
+    per launch, ``SPYRE_GDN_DELTA_COMMIT_LAYERS > 1``). False (nothing done): L = 1, or a pending layer is not a
+    batch-1 delta verify (the caller runs the per-layer commit)."""
+    if commit_layers() <= 1 or not store.pending:
+        return False
+    items = []
+    for layer_id, pend in store.pending.items():
+        if not (isinstance(pend, tuple) and len(pend) == 2 and isinstance(pend[1], DeltaPending)):
+            return False
+        vslot, dp = pend
+        if vslot != slot:
+            raise RuntimeError(f"device verify of slot {vslot} committed as slot {slot}")
+        if dp.plan.nreq != 1 or not 0 <= step < dp.plan.rows:
+            return False
+        items.append((layer_id, dp))
+    res = runner().commit_many([(dp, [0], [step]) for _, dp in items])
+    for (layer_id, _), r in zip(items, res):
+        store.entries[(layer_id, slot)] = r[0]
+    store.pending.clear()
+    return True
 
 
 _RUNNER: Optional[DeltaTreeRunner] = None
