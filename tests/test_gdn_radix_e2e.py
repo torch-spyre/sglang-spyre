@@ -91,7 +91,21 @@ def _serve(target, radix: bool, workload, **kw):
     with cpu.host_spyre_kernels(), torch.no_grad():
         sched = cpu.build_scheduler(cpu.server_args(target, None, **args))
         assert sched.server_args.disable_radix_cache == (not radix)
-        return {rid: _run(sched, rid, prompt) for rid, prompt in workload}
+        out = {rid: _run(sched, rid, prompt) for rid, prompt in workload}
+        _assert_no_free_slot_entries(sched)
+        return out
+
+
+def _assert_no_free_slot_entries(sched):
+    """Card entries live only on allocated mamba slots: a freed slot's entries are dropped with it."""
+    from sglang_spyre_backend import gdn_backend
+
+    backend = gdn_backend._ACTIVE[0]
+    if backend is None or backend.dev_states is None:
+        return
+    free = {int(x) for x in torch.as_tensor(sched.req_to_token_pool.mamba_allocator.free_slots).tolist()}
+    stale = sorted({slot for _, slot in backend.dev_states.entries} & free)
+    assert not stale, f"card entries on freed mamba slots {stale}"
 
 
 GDN_MODES = {

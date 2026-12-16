@@ -333,6 +333,9 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         self._device_mode = gdn_device.device_mode_enabled()
         if self._device_mode:
             self._hook_pool(mamba_pool)
+            allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+            if allocator is not None:
+                self._hook_allocator(allocator)
         _ACTIVE[0] = self
 
     # -- device-resident states ---------------------------------------------
@@ -414,6 +417,28 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         wrap("clear_slots", before_clear)
         wrap("get_cpu_copy", before_read)
         wrap("load_cpu_copy", lambda cpu, idx, *a, **k: before_clear(idx))
+
+    def _hook_allocator(self, allocator) -> None:
+        """A freed slot's card entries go with it: with the radix cache every finished request, track slot and
+        evicted tree node frees slots, and their (conv, hi, lo) entries (~0.8 MB per layer per card) otherwise
+        stay resident until the slot is reallocated and cleared. (A pending deferred delta commit is not
+        materialized here: its slot is stale, SPYRE_GDN_DROP_STALE_DEFERRED's case.)"""
+        if getattr(allocator.free, "_spyre_gdn_hooked", False):
+            return
+        free, clear = allocator.free, allocator.clear
+
+        def hooked_free(free_index, *args, **kwargs):
+            if self.dev_states is not None and self.dev_states.entries:
+                self.dev_states.drop([int(i) for i in torch.as_tensor(free_index).reshape(-1).tolist()])
+            return free(free_index, *args, **kwargs)
+
+        def hooked_clear(*args, **kwargs):
+            if self.dev_states is not None:
+                self.dev_states.drop({key[1] for key in self.dev_states.entries})
+            return clear(*args, **kwargs)
+
+        hooked_free._spyre_gdn_hooked = True
+        allocator.free, allocator.clear = hooked_free, hooked_clear
 
     def run_gdn_device(
         self,
