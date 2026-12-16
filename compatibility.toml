@@ -1,9 +1,9 @@
 # Reproducible compatibility baseline used by CI and hardware benchmarks.
 #
-# spyre-inference reference: upstream main dd9d5d1a (2026-12-12), with the
+# spyre-inference reference: upstream main 3d196a50 (2026-12-16), with the
 # torch-spyre rev and Spyre RPM bundle it pins.
-spyre_inference_revision = "dd9d5d1a"
-torch_spyre_revision = "92954c6d811969a07a8b5bfe9b1802b6919e2ab7"
+spyre_inference_revision = "3d196a50"
+torch_spyre_revision = "766238115948a74dbd4f87764f6f1261306b1cd7"
 # The vLLM spyre-inference runs against; the parity benchmark's reference leg.
 vllm_version = "0.34.0"
 vllm_revision = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
@@ -17,9 +17,9 @@ sglang_version = "1.0.0"
 sglang_revision = "168f85b3a1d85935da845cef2dd7fdd777329db1"
 # Optional HF-adapters integration.
 hf_adapters_revision = "bbf14b723df3c4b76002d00acd09b4d25b025eb5"
-# Spyre system RPM bundle that spyre-inference dd9d5d1a locks; spyre-rpms.lock
+# Spyre system RPM bundle that spyre-inference 3d196a50 locks; spyre-rpms.lock
 # carries the per-package builds.
-spyre_rpm_bundle = "main_snap_2026_12_08_04"
+spyre_rpm_bundle = "main_snap_2026_12_12_13"
 # The pods' sgl-venv has triton 3.9.0; the declared dependency stays the
 # triton-cpu 3.8.0 build spyre-inference installs (SGLang only imports it).
 python_version = "3.12"
@@ -29,7 +29,7 @@ python_version = "3.12"
 # and the RPMs differ. The attention implementation follows the installed torch-spyre
 # (sglang_spyre_backend/attn_select.py, SPYRE_ATTN_IMPL=auto):
 #   torch-spyre cab4721d (0.6.0.dev505, this stack)            -> legacy path (spyre-inference 0ccdbf6 port)
-#   torch-spyre 57f6bd95 (0.6.0.dev765) or newer, e.g. 92954c6d -> spyre-inference dd9d5d1a paged-attention port
+#   torch-spyre 57f6bd95 (0.6.0.dev765) or newer, e.g. 76623811 -> spyre-inference 3d196a50 paged-attention port
 [legacy_rpm_stack]
 torch_spyre_revision = "cab4721d4a3ff111338cc3edce0d495edb979012"
 spyre_inference_revision = "4a7d21df4627eca90b7e4e57a596d3ea82d61119"

@@ -18,13 +18,13 @@ The exact machine-readable baseline is in [`compatibility.toml`](compatibility.t
 
 | Component | Pin |
 |---|---|
-| spyre-inference reference | `dd9d5d1a` (main, 2026-12-12) |
-| torch-spyre | `92954c6d811969a07a8b5bfe9b1802b6919e2ab7` (the rev spyre-inference pins) |
+| spyre-inference reference | `3d196a50` (main, 2026-12-16) |
+| torch-spyre | `766238115948a74dbd4f87764f6f1261306b1cd7` (the rev spyre-inference pins) |
 | vLLM (spyre-inference's reference leg) | `0.34.0` (`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`) |
 | PyTorch / torchvision | `2.14.1` (CPU build) / `0.29.1` |
 | Transformers / tokenizers | `5.23.0` / `0.23.2` |
 | SGLang | `1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`) |
-| Spyre system RPMs | bundle `main_snap_2026_12_08_04`, [`spyre-rpms.lock`](spyre-rpms.lock) |
+| Spyre system RPMs | bundle `main_snap_2026_12_12_13`, [`spyre-rpms.lock`](spyre-rpms.lock) |
 | Python | 3.12 |
 
 spyre-inference and SGLang 1.0.0 both pin torch 2.14.1; SGLang pins transformers 5.19.0.
@@ -34,7 +34,7 @@ bundle, copied from the reference revision.
 
 Pods on the older image (2026-11-23, bundle `main_snap_2026_11_11_09`, torch-spyre `cab4721d`) still run: the
 attention implementation follows the installed torch-spyre (`sglang_spyre_backend/attn_select.py`,
-`SPYRE_ATTN_IMPL=auto|port|legacy`). From 0.6.0.dev765 (`57f6bd95`) on, it is the spyre-inference dd9d5d1a
+`SPYRE_ATTN_IMPL=auto|port|legacy`). From 0.6.0.dev765 (`57f6bd95`) on, it is the spyre-inference 3d196a50
 paged-attention port; on older builds such as `cab4721d`, the previous 0ccdbf6 port kept under
 `sglang_spyre_backend/_attn_legacy/` (its tests are in `tests/legacy_attn/`, run in their own pytest process).
 
@@ -96,7 +96,7 @@ boundary allows. Kernels are vendored unchanged; framework glue is rewritten
 only where vLLM types are involved.
 
 - **Attention** (`sglang_spyre_backend/ops/`, unchanged copies of
-  `spyre_inference/v1/attention/ops/` at spyre-inference dd9d5d1a): the head-major
+  `spyre_inference/v1/attention/ops/` at spyre-inference 3d196a50): the head-major
   paged KV cache, the per-sequence prefill kernel with page groups, and the one
   batched decode kernel every decode batch takes (shared block slots for up to
   `max_num_seqs` sequences, grouped calls for jagged batches), both walking a
@@ -189,7 +189,7 @@ Spyre while SGLang keeps host-side scheduling tensors on CPU.
 ## Verification and benchmark
 
 CPU tests (no card, but torch-spyre importable; the attention and bucketer test
-files are ported from spyre-inference dd9d5d1a):
+files are ported from spyre-inference 3d196a50):
 
 ```bash
 pytest -q tests/test_spyre_attn_bucketer.py tests/test_decode_grouping.py \

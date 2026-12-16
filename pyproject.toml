@@ -76,11 +76,11 @@ torch-spyre = ["torch==2.14.1"]
 USE_SPYRE_PROFILER = "0"
 # Must equal [tool.spyre-rpms] bundle, as in spyre-inference: a change makes uv
 # rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_12_08_04"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_12_13"
 
 [tool.uv.sources]
 hf-adapters-spyre = { git = "https://github.com/torch-spyre/hf-adapters", rev = "bbf14b723df3c4b76002d00acd09b4d25b025eb5" }
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "92954c6d811969a07a8b5bfe9b1802b6919e2ab7" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "766238115948a74dbd4f87764f6f1261306b1cd7" }
 torch = [{ index = "pytorch-cpu" }]
 triton = [
   { url = "https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", marker = "python_version == '3.11'" },
@@ -99,7 +99,7 @@ explicit = true
 # Check it offline with spyre-inference's
 # `python3 scripts/lock_spyre_rpms.py --verify --pyproject <this file>`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_12_08_04"
+bundle = "main_snap_2026_12_12_13"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",

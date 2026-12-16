@@ -5,6 +5,7 @@ importing SGLang activates the Spyre platform, which opens the single-tenant car
 """
 
 import os
+import pickle
 from types import SimpleNamespace
 
 import torch
@@ -42,5 +43,6 @@ def collective_worker(rank, port, q):
         out["unaligned_compiled_raised"] = False
     except ValueError:
         out["unaligned_compiled_raised"] = True
-    q.put((rank, out))
+    # By value: a queued tensor goes by fd, which the parent cannot fetch once this process exits.
+    q.put((rank, pickle.dumps(out)))
     dist.destroy_process_group()

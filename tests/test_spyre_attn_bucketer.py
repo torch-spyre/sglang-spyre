@@ -28,6 +28,7 @@ if _attn_select.legacy():  # spyre-inference 3e880fc port tests; tests/legacy_at
                  allow_module_level=True)
 
 
+import logging
 from dataclasses import FrozenInstanceError, dataclass
 
 import pytest
@@ -226,18 +227,12 @@ class TestVariants:
         assert SpyreAttnBucketer(make_config(max_num_seqs=6)).num_seqs_buckets == [1, 2, 4, 6]
 
     @pytest.mark.parametrize("max_num_seqs", [1, 2, 3])
-    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs, monkeypatch):
+    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs):
         """Small batches dispatch to the batched kernel too, so each has a bucket."""
         b = SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs))
         assert b.num_seqs_buckets == list(range(1, max_num_seqs + 1))
         assert b.batched_decode_variants()
         assert b.find_sequence_bucket(max_num_seqs) == max_num_seqs
-
-        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", str(max_num_seqs))
-        envs.clear_env_cache()
-        assert SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs)).num_seqs_buckets == [
-            max_num_seqs
-        ]
 
 
 class TestEnvOverride:
@@ -292,6 +287,14 @@ class TestEnvOverride:
     def test_parse_buckets_empty_is_none(self):
         assert _parse_buckets("") is None
         assert _parse_buckets(None) is None
+
+
+    def test_removed_num_seqs_override_warns_and_is_ignored(self, monkeypatch, caplog):
+        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", "1,3")
+        with caplog.at_level(logging.WARNING, logger="sglang_spyre_backend"):
+            b = SpyreAttnBucketer(make_config(max_num_seqs=8))
+        assert b.num_seqs_buckets == [1, 2, 4, 8]
+        assert any("SPYRE_ATTN_NUM_SEQS_BUCKETS" in r.getMessage() for r in caplog.records)
 
 
 class TestBatchedDecodeVariants:

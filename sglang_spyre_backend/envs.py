@@ -48,8 +48,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
-    # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
-    # default buckets of powers of two from 1 up to max_num_seqs.
+    # Comma-separated num_seqs buckets for the legacy (_attn_legacy) batched decode kernel,
+    # unset uses powers of two up to max_num_seqs. The port ignores it (spyre-inference #1896).
     "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.

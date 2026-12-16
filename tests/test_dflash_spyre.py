@@ -174,8 +174,9 @@ class Reference:
             self.model = DFlash2DraftModel(cfg).float()
             self.model.load_weights(list(sd.items()))
             self.model.set_block_size(block)
+            # SGLang 1.0.0's candidate_topk reads the head's tp_size (1: unsharded).
             self.model.lm_head = SimpleNamespace(weight=lm_head, org_vocab_size=lm_head.shape[0],
-                                                 quant_method=None)
+                                                 quant_method=None, tp_size=1)
         self.attns = []
         for layer in self.model.layers:
             stub = _StubAttn(layer.self_attn)
@@ -194,9 +195,10 @@ class Reference:
 
         feats = torch.cat([f for f, _ in self.ctx[req]])
         pos = torch.cat([p for _, p in self.ctx[req]])
-        # flashinfer's top-k is CUDA-only; sglang's own fallback (torch.topk) is the host path.
+        # flashinfer's top-k is CUDA-only; SGLang 1.0.0's radix_topk falls back to torch.topk
+        # for a non-CUDA tensor (it lives in the sampling topk op now).
         with sglang_rank(), torch._dynamo.config.patch(disable=True), \
-                patch("sglang.srt.models.dflash._flashinfer_top_k", None):
+                patch("sglang.kernels.ops.sampling.topk._flashinfer_top_k", None):
             ctx_hidden = self.model.project_target_hidden(feats)
             for layer, stub in zip(self.model.layers, self.attns):
                 a = layer.self_attn
@@ -289,7 +291,7 @@ def test_rounds_match_sglang_dflash2(prompts, block, window):
     cfg_hf, sd, embed, lm_head, cfg, drafter = _setup(block, window)
     ref = Reference(cfg_hf, sd, embed, lm_head, block)
     log = _run_rounds(drafter, prompts, rounds=4, ref=ref)
-    from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
+    from sglang.kernels.ops.speculative.dflash import compute_dflash_correct_drafts_and_bonus
     from sglang.srt.speculative.dflash_worker_v2 import _commit_accept
 
     for r, rec in enumerate(log):

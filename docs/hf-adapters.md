@@ -127,7 +127,7 @@ disabled. An explicit positive `max_running_requests` bounds the batch shapes.
 Use a Linux Spyre host or runtime container with the IBM runtime and compiler
 installed, access to a Spyre accelerator, Python 3.11 or later, and `uv`. The
 project's dependency set uses SGLang 1.0.0, PyTorch 2.14.1, Transformers 5.23.0,
-tokenizers 0.23.2 and the Spyre RPM bundle `main_snap_2026_12_08_04`.
+tokenizers 0.23.2 and the Spyre RPM bundle `main_snap_2026_12_12_13`.
 `pyproject.toml` and `uv.lock` select the Python dependencies and source revisions;
 `spyre-rpms.lock` specifies the system packages. Python installation does not
 install those system RPMs.

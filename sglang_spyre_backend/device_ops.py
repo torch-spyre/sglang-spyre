@@ -13,9 +13,10 @@ forward per op class via ``BaseFusedOp.register_oot_forward(op_cls, fn,
 
 - RMSNorm runs upstream's fp32-promoted native body, as spyre-inference does
   since torch-spyre#4490 kept the fp32 reduction in the compiled graph (#936).
-- Gemma-4's norms run SGLang's ``Gemma4RMSNorm`` CUDA semantics in fp32 native
-  math, the same math vLLM's ``RMSNorm`` uses for Gemma-4 (#845 for the fp32
-  Gemma form), including the router's folded scale.
+- Gemma-4's norms run SGLang's ``Gemma4RMSNorm`` CUDA semantics, including the
+  router's folded scale. Like spyre-inference (#1912), Gemma-4's ``RMSNorm`` and
+  ``Gemma4RMSNorm`` run in the activation dtype (``models.post_load`` sets
+  ``spyre_activation_dtype``); every other model keeps the fp32 math.
 - RoPE is the device-resident 2x2 rotation, with the cache cast to the model
   dtype at build time (#1393) and the split-free form for a sub-stick half head
   (#1158). Gemma-4's proportional RoPE is a full neox rotation over an
@@ -39,7 +40,25 @@ _STICK = 64
 # ---------------------------------------------------------------------------
 # RMSNorm: upstream fp32 native math (vllm/ir/ops/layernorm.py), residual first.
 # ---------------------------------------------------------------------------
+def activation_dtype_rms_norm(x, residual, weight, eps):
+    """RMSNorm, after the fused residual add, without vLLM's fp32 round trip.
+
+    torch-spyre decomposes ``F.rms_norm`` in the activation dtype, six ops (five without a
+    weight): DLFloat16's range (max ~8.6e9) keeps ``x * x`` finite without fp32.
+    """
+    if residual is not None:
+        x = x + residual
+        residual = x
+    out = F.rms_norm(x, x.shape[-1:], weight, eps)
+    return out if residual is None else (out, residual)
+
+
 def _rmsnorm_forward_spyre(self, x, residual=None, post_residual_addition=None, **_):
+    if getattr(self, "spyre_activation_dtype", False):
+        if post_residual_addition is not None:
+            x = x + post_residual_addition
+        weight = self.weight if getattr(self, "has_weight", True) else None
+        return activation_dtype_rms_norm(x, residual, weight, self.variance_epsilon)
     orig_dtype = x.dtype
     x = x.to(torch.float32)
     if residual is not None:
@@ -87,6 +106,8 @@ def _gemma4_rmsnorm_forward_spyre(self, x):
     ``scale * hidden_size**-0.5`` into a ``with_scale=False`` norm's weight. The
     weight of every other ``with_scale=False`` norm (``v_norm``) is ones.
     """
+    if getattr(self, "spyre_activation_dtype", False):
+        return activation_dtype_rms_norm(x, None, self.weight, self.eps)
     orig_dtype = x.dtype
     xf = x.float()
     xf = xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + self.eps, -0.5)

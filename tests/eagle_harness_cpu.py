@@ -333,6 +333,7 @@ def oracle_draft(reference: List[int], confidence):
     """
     from unittest.mock import patch
 
+    require_harness()
     from eagle_harness.sglang import draft_extend, draft_steps
     from sglang_spyre_backend import eagle_harness_port as port
 
@@ -407,8 +408,44 @@ def read_rounds(path: str) -> List[dict]:
 # --------------------------------------------------------------------------- in-process scheduler
 
 
+def harness_unusable_reason() -> Optional[str]:
+    """Why the EAGLE-4 harness cannot run on this sglang, or None.
+
+    Two independent refusals: eagle-harness 0.1.5 checks sglang's hook table at
+    load time and registers nothing when it differs (``eagle_harness.compat``
+    names every missing hook; it needs sglang 0.5.23 + its eagle hooks), and
+    SGLang 1.0.0 has no ``speculative_algorithm_config`` argument with which to
+    hand the harness its mode, so its scheduler cannot even request
+    EAGLE_HARNESS. Both are host properties, not this port's."""
+    import importlib.util
+    import inspect
+
+    if importlib.util.find_spec("eagle_harness") is None:
+        return "eagle_harness is not installed (put the eagle-harness package on PYTHONPATH)"
+    from sglang.srt.server_args import ServerArgs
+
+    if "speculative_algorithm_config" not in inspect.signature(ServerArgs).parameters:
+        return "sglang has no speculative_algorithm_config argument (SGLang 1.0.0): the harness config cannot be passed"
+    from eagle_harness.compat import check
+
+    report = check("sglang")
+    return None if report.ok else report.refusal()
+
+
+def require_harness() -> None:
+    """Skip the calling test when the EAGLE-4 harness cannot run on this sglang."""
+    import pytest
+
+    reason = harness_unusable_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+
 def server_args(target: str, draft: Optional[str], *, harness_config: Optional[dict] = None, **kw):
     from sglang.srt.server_args import ServerArgs
+
+    if draft is not None:
+        require_harness()
 
     args = dict(
         model_path=target,
@@ -480,6 +517,12 @@ def teardown_scheduler() -> None:
     destroy_model_parallel()
     destroy_distributed_environment()
     bootstrap.reset_parallel_initialised()
+    # The delta-tree runner is a process singleton: a scheduler torn down with
+    # an accepted-but-uncommitted verify would hand its pending state (and its
+    # compiled fold plans) to the next scheduler this process builds.
+    from sglang_spyre_backend import gdn_tree_delta
+
+    gdn_tree_delta.reset()
 
 
 def build_scheduler(args):

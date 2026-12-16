@@ -14,7 +14,7 @@
 
 """Final normalization of an online softmax, with optional attention sinks.
 
-Ported verbatim from ``spyre_inference/v1/attention/ops/sinks.py`` at spyre-inference dd9d5d1a
+Ported verbatim from ``spyre_inference/v1/attention/ops/sinks.py`` at spyre-inference 3d196a50
 (only the import paths differ).
 """
 

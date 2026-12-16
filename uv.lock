@@ -4983,7 +4983,7 @@ requires-dist = [
     { name = "hf-adapters-spyre", marker = "extra == 'hf-adapters'", git = "https://github.com/torch-spyre/hf-adapters?rev=bbf14b723df3c4b76002d00acd09b4d25b025eb5" },
     { name = "sglang", specifier = "==1.0.0" },
     { name = "torch", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?rev=92954c6d811969a07a8b5bfe9b1802b6919e2ab7" },
+    { name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?rev=766238115948a74dbd4f87764f6f1261306b1cd7" },
     { name = "torchcodec", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==0.17.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", specifier = "==0.29.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "triton", marker = "python_full_version < '3.11' and platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==3.8.0" },
@@ -5379,8 +5379,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "0.6.0.dev859+main.g92954c6d"
-source = { git = "https://github.com/torch-spyre/torch-spyre?rev=92954c6d811969a07a8b5bfe9b1802b6919e2ab7#92954c6d811969a07a8b5bfe9b1802b6919e2ab7" }
+version = "0.6.0.dev917+main.g76623811"
+source = { git = "https://github.com/torch-spyre/torch-spyre?rev=766238115948a74dbd4f87764f6f1261306b1cd7#766238115948a74dbd4f87764f6f1261306b1cd7" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },

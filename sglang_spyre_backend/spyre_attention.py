@@ -15,7 +15,7 @@
 """Paged KV-cache attention for Spyre: a dense head-major page tensor and online softmax.
 
 Framework-neutral half of ``spyre_inference/v1/attention/backends/spyre_attn.py`` at
-spyre-inference dd9d5d1a (warmup recording of ``v1/attention/warmup.py`` lives in
+spyre-inference 3d196a50 (warmup recording of ``v1/attention/warmup.py`` lives in
 ``SpyreAttentionImpl.record_graphs``; the SGLang adapter is ``attention.py``).
 
 A page is stored as ``[num_kv_heads, block_size, head_size]``, which needs no permute before
@@ -360,6 +360,26 @@ _scatter_rows_compiled = canonical_dispatch(torch.compile(_scatter_rows_kernel, 
 
 # Always compiled: eager index_copy_ rejects an int32 index and falls back to CPU.
 _reshape_compiled = canonical_dispatch(torch.compile(reshape_and_cache_kernel, dynamic=False))
+
+
+def _without_sdsc_reuse(fn):
+    """Compile ``fn`` with one SDSC per op: reusing one in a bundle that scatters faults
+    the card (torch-spyre#7169), which the fp8 store hits. Scoped to this graph so other
+    compiles keep reuse. The kernel cache is bypassed too: its key ignores sdsc_cache."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        from torch_spyre._inductor import config as spyre_config
+
+        with spyre_config.patch(sdsc_cache=False, spyre_kernel_cache=False):
+            return fn(*args, **kwargs)
+
+    return run
+
+
+_reshape_fp8_compiled = _without_sdsc_reuse(
+    canonical_dispatch(torch.compile(reshape_and_cache_kernel, dynamic=False))
+)
 
 
 # ---------------------------------------------------------------------------------------
@@ -1637,7 +1657,8 @@ class SpyreAttentionImpl:
         )
         k_rows, v_rows = self.kv_slot_views(kv_cache)
         k_scale, v_scale = self._kernel_kv_scales()
-        _reshape_compiled(key, value, k_rows, v_rows, write_index, k_scale=k_scale, v_scale=v_scale)
+        reshape = _reshape_fp8_compiled if self.kv_cache_fp8 else _reshape_compiled
+        reshape(key, value, k_rows, v_rows, write_index, k_scale=k_scale, v_scale=v_scale)
         return k_rows
 
     # ------------------------------------------------------------------
@@ -1691,7 +1712,8 @@ class SpyreAttentionImpl:
                 src.numel(),
                 self.num_kv_heads,
             )
-            _reshape_compiled(key, value, k_rows, v_rows, prepared.dst_index)
+            reshape = _reshape_fp8_compiled if self.kv_cache_fp8 else _reshape_compiled
+            reshape(key, value, k_rows, v_rows, prepared.dst_index)
             return
         src_index = self.kv_write_index(src.to(torch.int64), device)
         dst_index = self.kv_write_index(dst.to(torch.int64), device)

@@ -6,6 +6,7 @@ tensors standing in for Spyre ones; the device gate is a real TP2 run.
 
 import multiprocessing as mp
 import os
+import pickle
 import socket
 from types import SimpleNamespace
 
@@ -94,7 +95,7 @@ def test_spyre_collectives_on_gloo():
     procs = [ctx.Process(target=_tp_helpers.collective_worker, args=(r, port, q)) for r in range(2)]
     for p in procs:
         p.start()
-    results = dict(q.get(timeout=180) for _ in procs)
+    results = {r: pickle.loads(o) for r, o in (q.get(timeout=180) for _ in procs)}
     for p in procs:
         p.join(60)
     base = torch.arange(6, dtype=torch.float32).reshape(2, 3)

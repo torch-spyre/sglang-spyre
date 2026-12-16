@@ -253,7 +253,7 @@ def resident_worker_cls(base):
                 self._stf_dbg = (ids_h, par_h, dep_h)
                 base = prefix_lens + slot_base
                 locs = locs_all[slot_base : slot_base + n]
-                kv_plan = self.target_worker.model_runner.kv_index_translator.plan(
+                iteration_ids = self.target_worker.model_runner.runner_ids.plan(
                     req_pool_indices=batch.req_pool_indices, seq_lens=base,
                     seq_lens_cpu=torch.tensor([p0 + slot_base], dtype=torch.int64), write_virtual=locs, read_extent=n)
                 tmask = chain_mask
@@ -269,7 +269,7 @@ def resident_worker_cls(base):
                     positions=((base + torch.tensor(dep_h)) if "pos" in dbg else (base + torch.arange(n))).to(
                         torch.int64).to(device),
                     draft_token_num=n, custom_mask=tmask.reshape(-1).to(device),
-                    capture_hidden_mode=up.CaptureHiddenMode.FULL, kv_loc_plan=kv_plan)
+                    capture_hidden_mode=up.CaptureHiddenMode.FULL, iteration_ids=iteration_ids)
                 vin.spyre_tree_parents = [par_h if "gdn" in dbg else chain]  # else shapes only (DevicePlan)
                 batch.out_cache_loc = locs
                 sl_cpu, sl_sum, sl = batch.seq_lens_cpu, batch.seq_lens_sum, batch.seq_lens

@@ -1324,6 +1324,13 @@ class DeltaTreeRunner:
     def has_deferred(self, layer_id=None) -> bool:
         return bool(self._deferred) if layer_id is None else layer_id in self._deferred
 
+    def reset(self) -> None:
+        """Forget the previous scheduler's deferred commits and compiled plans."""
+        self._deferred.clear()
+        self._plans.clear()
+        self._cplans.clear()
+        self._fold_lag.clear()
+
     def materialize(self, store, layer_ids=None) -> None:
         """Run the deferred commits as commit graphs (one launch per layer) into ``store.entries``: needed before
         anything else reads the state (decode, host write-back, a batch change)."""
@@ -1493,6 +1500,16 @@ def runner() -> DeltaTreeRunner:
     if _RUNNER is None:
         _RUNNER = DeltaTreeRunner()
     return _RUNNER
+
+
+def reset() -> None:
+    """Drop the process singleton's per-scheduler state: a test process builds
+    one scheduler after another, and pending commits (and the plans built for
+    the old pool) must not outlive the scheduler that accepted them. The
+    runner object and its counters stay, so a test holding it keeps reading
+    this process's totals."""
+    if _RUNNER is not None:
+        _RUNNER.reset()
 
 
 __all__ = [

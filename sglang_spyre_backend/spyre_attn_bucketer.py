@@ -15,8 +15,8 @@
 """Bucketer for the attention kernel's compiled variants.
 
 Ported from ``spyre_inference/v1/attention/spyre_attn_bucketer.py`` at spyre-inference
-dd9d5d1a (dynamic page counts #1585/#1707/#1752, no KV ladder #1756, shared-slot decode
-#1757/#1863/#1897, window page bounds #1843). SGLang changes, all on the config input:
+3d196a50 (dynamic page counts #1585/#1707/#1752, no KV ladder #1756, shared-slot decode
+#1757/#1863/#1897, window page bounds #1843, no num_seqs override #1896). SGLang changes, all on the config input:
 a ``BucketerConfig`` with the engine limits instead of vLLM's ``VllmConfig`` (no pooling
 runner cap), ``extra_query_buckets`` (the speculative verify widths and
 ``SPYRE_PREFILL_BUCKETS``, recorded as their own query buckets). Declaring pages needs a
@@ -64,6 +64,7 @@ Vocabulary:
 from __future__ import annotations
 
 import bisect
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple, TypedDict
@@ -410,10 +411,9 @@ def _resolve_buckets(
 ) -> list[int]:
     """One axis's buckets: the env override clamped to ``limit``, else ``default()``.
 
-    ``limit`` bounds the lengths the engine can schedule (max_model_len for kv,
-    max_num_batched_tokens for query, max_num_seqs for the batch axis). Entries
-    above it are unreachable, so they are dropped, and ``limit`` itself is added
-    when missing.
+    ``limit`` bounds the lengths the engine can schedule (max_num_batched_tokens for
+    query). Entries above it are unreachable, so they are dropped, and ``limit`` itself
+    is added when missing.
     """
     buckets = _parse_buckets(raw)
     if buckets is None:
@@ -469,15 +469,16 @@ class SpyreAttnBucketer:
         max_model_len = config.max_model_len
         max_batched = config.max_num_batched_tokens
 
-        # Default: powers of two up to max_num_seqs, the batch sizes the batched
-        # decode kernel can be asked for.
+        # Powers of two up to max_num_seqs, the batch sizes the batched decode kernel can
+        # be asked for.
         max_num_seqs = config.max_num_seqs
-        self._num_seqs_buckets: list[int] = _resolve_buckets(
-            envs.SPYRE_ATTN_NUM_SEQS_BUCKETS,
-            max_num_seqs,
-            "SPYRE_ATTN_NUM_SEQS_BUCKETS",
-            lambda: list(_powers_of_two_up_to(max_num_seqs)),
-        )
+        self._num_seqs_buckets: list[int] = list(_powers_of_two_up_to(max_num_seqs))
+        if os.environ.get("SPYRE_ATTN_NUM_SEQS_BUCKETS"):
+            logger.warning(
+                "SPYRE_ATTN_NUM_SEQS_BUCKETS is no longer read (#1896); the num_seqs buckets "
+                "are powers of two up to max_num_seqs: %s.",
+                ",".join(map(str, self._num_seqs_buckets)),
+            )
 
         # Default: [1] (the decode-only batch, exempt from query padding by
         # build()) then multiples of a step up to max_num_batched_tokens, the
@@ -545,7 +546,7 @@ class SpyreAttnBucketer:
                 )
             else:
                 self._shared_slots = slots
-                self._shared_slot_seqs = min(slots, self._num_seqs_buckets[-1])
+                self._shared_slot_seqs = min(slots, max_num_seqs)
                 self._shared_slot_chunk_range = _shared_slot_chunk_range(
                     self._page_range,
                     self._shared_slot_seqs,

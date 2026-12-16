@@ -302,7 +302,7 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
     # -- device-resident states ---------------------------------------------
 
     def _pool_tensors(self, layer_id: int):
-        cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
+        cache = self.req_to_token_pool.mamba_pool.mamba2_layer_cache(self.req_to_token_pool.mamba_map[layer_id])
         return cache.conv[0], cache.temporal
 
     def _to_host(self, layer_id: int, slots) -> None:
@@ -650,7 +650,7 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         x = mixed_qkv.float()
         b = b.float()
         a = a.float()
-        cache = self.req_to_token_pool.mamba2_layer_cache(p.layer_id)
+        cache = self.req_to_token_pool.mamba_pool.mamba2_layer_cache(self.req_to_token_pool.mamba_map[p.layer_id])
         conv_pool = cache.conv[0]  # [S+1, C, K-1]
         ssm_pool = cache.temporal  # [S+1, HV, Dv, Dk]
         self._to_host(p.layer_id, step.slots)
