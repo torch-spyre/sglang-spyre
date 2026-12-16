@@ -12,7 +12,7 @@ import argparse
 import json
 
 
-def _ref_rows(rec, b_ref=None):
+def _ref_rows(rec, b_ref=None, key="waves"):
     out = {}
     if "examples" in rec:
         for e in rec["examples"]:
@@ -21,7 +21,7 @@ def _ref_rows(rec, b_ref=None):
     for v in rec["batch_sizes"]:
         if b_ref is not None and v["batch_size"] != b_ref:
             continue
-        for w in v["waves"]:
+        for w in v.get(key) or []:
             for r in w["requests"]:
                 lp = r.get("meta_info_logprobs")
                 top2 = None
@@ -38,8 +38,9 @@ def main():
     ap.add_argument("B", type=int)
     ap.add_argument("--ref-b", type=int, default=None, help="reference batch size (default: any, first seen)")
     ap.add_argument("--gap", type=float, default=0.1)
+    ap.add_argument("--ref-key", default="waves", help="waves | logprob_waves (dflash_forest_bench --logprobs-pass)")
     a = ap.parse_args()
-    ref = _ref_rows(json.load(open(a.ref)), a.ref_b)
+    ref = _ref_rows(json.load(open(a.ref)), a.ref_b, a.ref_key)
     cand = {v["batch_size"]: v for v in json.load(open(a.cand))["batch_sizes"]}[a.B]
     n_eq = n_tie = n_bad = 0
     gaps = []

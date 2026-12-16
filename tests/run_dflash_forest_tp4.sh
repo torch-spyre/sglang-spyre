@@ -34,6 +34,7 @@ if [ -f "$KEPT" ]; then for kv in $(cat "$KEPT"); do export "$kv"; done; fi
 EXTRA=""
 [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"
 [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
+[ "${LOGPROBS_PASS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs-pass"  # untimed top-2 reference waves after the timed ones
 [ -n "${BENCH:-}" ] && EXTRA="$EXTRA --bench $BENCH"  # batch_scaler: BENCH=realistic (SPAB K1)
 cd $SRC
 echo "run_dflash_forest_tp4: TAG=$TAG BS=${BS:-1,16} NEW=${NEW:-128} REF=$REF kept=$(cat $KEPT 2>/dev/null) $(env | grep -E '^SPYRE_(DFLASH|GDN|DEVICE)' | sort | tr '\n' ' ')"
