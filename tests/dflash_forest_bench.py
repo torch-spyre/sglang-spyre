@@ -165,8 +165,12 @@ def main() -> None:
             waves = []
             for w in range(n_waves):
                 k = offsets[w]
+                from _loadmax import LoadMax
+
+                _lm = LoadMax().start()
                 wall, done = loop.run_until_complete(_wave(engine, cases[k:] + cases[:k], b, args.max_new_tokens,
                                                            args.logprobs))
+                _wave_load_max = _lm.stop()
                 reqs = []
                 for i, case, out, lat in done:
                     ids = out.get("output_ids")
@@ -178,7 +182,7 @@ def main() -> None:
                         row.update(_compare(out, ref[case["prompt_sha256"]]))
                     reqs.append(row)
                 waves.append(dict(wall_s=wall, aggregate_tok_s=b * args.max_new_tokens / wall,
-                                  per_user_tok_s=statistics.mean(r["tok_s"] for r in reqs), requests=reqs,
+                                  per_user_tok_s=statistics.mean(r["tok_s"] for r in reqs), requests=reqs, load_max=_wave_load_max,
                                   load_end=_load1()))
             rows = _rounds(round_log)[mark:]  # the timed waves' rounds only (before any refill rounds)
             refill = None
