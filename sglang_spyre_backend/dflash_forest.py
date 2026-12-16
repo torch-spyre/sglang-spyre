@@ -597,6 +597,10 @@ def _install_entries_guard(cls) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 
 SPLIT_COMMIT_ENV = "SPYRE_DFLASH_FOREST_SPLIT_COMMIT"
+# The picked-subset commit graph (csubH*) gave wrong numerics on the card (2026-12-16: self-test max_rel 0.10-0.42 on
+# all 4 TP ranks, forest:csubH1of4x8d8). It is banned on device: split_commit is off by default, and _subset_fn
+# refuses a device compile unless this explicit opt-in is set.
+CSUBH_OPT_IN_ENV = "SPYRE_DFLASH_FOREST_ALLOW_CSUBH"
 SPLIT_STATS = dict(single=0, split=0, units_saved=0)
 SEAT_WIDTHS: set = set()  # every drafter width W a re-seat used (one drafter graph set per W)
 
@@ -661,6 +665,9 @@ _SUBSET_FNS: dict = {}
 def _subset_fn(device, tag):
     if device.type == "cpu":
         return commit_subset_graph
+    if os.environ.get(CSUBH_OPT_IN_ENV, "0") != "1":
+        raise RuntimeError(f"forest:{tag}: the picked-subset commit (csubH*) is banned on device (wrong numerics on "
+                           f"the card, 2026-12-16); keep {SPLIT_COMMIT_ENV}=0, or set {CSUBH_OPT_IN_ENV}=1 to opt in")
     fn = _SUBSET_FNS.get(tag)
     if fn is None:
         from sglang_spyre_backend import spyre_selftest
@@ -707,12 +714,12 @@ def commit_subset(dp, reqs, steps):
 def split_commit(dp, reqs, steps):
     """``DeltaPending.commit_rows`` with a per-request depth split (:func:`commit_choice`): the forest graph commits
     the short paths at their small depth bucket, and :func:`commit_subset` commits the long paths. Bit-equal to
-    ``commit_rows`` (same state-update math, exact one-hot row picks). ``SPYRE_DFLASH_FOREST_SPLIT_COMMIT=0``: one
-    graph."""
+    ``commit_rows`` (same state-update math, exact one-hot row picks). Off by default (one graph); opt in with
+    ``SPYRE_DFLASH_FOREST_SPLIT_COMMIT=1`` (on device it also needs ``SPYRE_DFLASH_FOREST_ALLOW_CSUBH=1``)."""
+    if os.environ.get(SPLIT_COMMIT_ENV, "0") != "1" or not reqs:
+        return dp.commit_rows(reqs, steps)
     plan = dp.plan
     lens = [len(plan.path(r, s)) for r, s in zip(reqs, steps)]
-    if os.environ.get(SPLIT_COMMIT_ENV, "1") != "1" or not reqs:
-        return dp.commit_rows(reqs, steps)
     d, longs = commit_choice(lens, plan.nreq)
     if not longs:
         SPLIT_STATS["single"] += 1

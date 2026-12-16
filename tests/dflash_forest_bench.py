@@ -72,8 +72,8 @@ def main() -> None:
     p.add_argument("--all-cases", type=int, default=1, help="1: timed waves rotate through every item (default)")
     p.add_argument("--slow-round-ms", type=float, default=5000.0, help="rounds above this: compile / re-check rounds")
     p.add_argument("--warmup-waves", type=int, default=2, help="warm-up waves at B >= cases (default 2)")
-    p.add_argument("--kv-mult", type=float, default=2.0,
-                   help="max_total_tokens = (max B + 1) x context x this (default 2: room for B GDN state slots)")
+    p.add_argument("--kv-mult", type=float, default=1.0,
+                   help="max_total_tokens = (max B + 1) x context x this (default 1; KV_MULT=2 faulted forest NOSPEC on the card)")
     p.add_argument("--refill", type=int, default=0,
                    help="after the waves: N requests kept B in flight (a finished request is replaced at once), "
                         "aggregate tok/s = N x new / wall: serving throughput without the per-wave drain tail")

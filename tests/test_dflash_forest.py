@@ -564,7 +564,7 @@ ACTS = "/home/galbloch/sgl-tp/agent-gdn/study/acts.pt"
 
 
 @pytest.mark.skipif(not os.path.exists(ACTS), reason="real Qwen3.8 GDN layer activations (pf2 study data)")
-def test_split_commit_bit_equal_real_layer():
+def test_split_commit_bit_equal_real_layer(monkeypatch):
     """The per-request-depth commit (short paths in the forest graph at a small depth + the long paths in a picked
     subset graph) is bit-equal to the one-graph commit, on a real Qwen3.8 GDN layer (48, TP4 rank 0), B=16, n=8."""
     import spyre_gdn_tree_delta_probe as pr
@@ -572,6 +572,7 @@ def test_split_commit_bit_equal_real_layer():
     from sglang_spyre_backend import gdn_device as dev
     from sglang_spyre_backend import gdn_tree_delta as dl
 
+    monkeypatch.setenv(F.SPLIT_COMMIT_ENV, "1")  # CPU: the eager subset graph (the device form is banned)
     study, cfg, w, acts = pr._real_layer(48, 0, ACTS)
     nreq, n = 16, 8
     qkvz, ba, conv_pool, ssm_pool = pr.build_case(study, cfg, w, acts, nreq, n, 64)
@@ -600,3 +601,33 @@ def test_split_commit_bit_equal_real_layer():
                 assert torch.equal(g, e), f"request {b} step {st[b]}: split commit differs"
     assert split_seen >= 3, f"the split path ran {split_seen} times"
     print(f"\nsplit commit: {F.SPLIT_STATS}")
+
+
+def test_split_commit_off_by_default(monkeypatch):
+    """No default path reaches the banned picked-subset commit (csubH*): split_commit is the one-graph commit unless
+    SPYRE_DFLASH_FOREST_SPLIT_COMMIT=1."""
+    monkeypatch.delenv(F.SPLIT_COMMIT_ENV, raising=False)
+
+    class DP:
+        roots = ["r0", "r1"]
+
+        def commit_rows(self, reqs, steps):
+            return ["one-graph"] * len(reqs)
+
+    def banned(*a, **k):
+        raise AssertionError("commit_subset reached by default")
+
+    monkeypatch.setattr(F, "commit_subset", banned)
+    assert F.split_commit(DP(), [0, 1], [0, 7]) == ["one-graph", "one-graph"]
+
+
+def test_csubh_device_compile_refused_without_opt_in(monkeypatch):
+    """On a non-CPU device the csubH* graph raises unless SPYRE_DFLASH_FOREST_ALLOW_CSUBH=1 (wrong numerics on the card,
+    2026-12-16)."""
+    monkeypatch.delenv(F.CSUBH_OPT_IN_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="banned on device"):
+        F._subset_fn(torch.device("meta"), "csubH1of4x8d8")
+    monkeypatch.setenv(F.CSUBH_OPT_IN_ENV, "0")
+    with pytest.raises(RuntimeError, match="banned on device"):
+        F._subset_fn(torch.device("meta"), "csubH2of8x8d4")
+    assert F._subset_fn(torch.device("cpu"), "csubH1of4x8d8") is F.commit_subset_graph
