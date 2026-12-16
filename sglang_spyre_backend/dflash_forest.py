@@ -296,6 +296,52 @@ def split_draft(drafter, rank: int, world: int, anchors: Sequence[int], pending,
     return tokens, parents, depth
 
 
+SHAPE_POLICY_ENV = "SPYRE_DFLASH_FOREST_SHAPE_POLICY"  # 1: per-round tree (K = k_use) vs chain (K = 1), ShapePolicy
+
+
+class ShapePolicy:
+    """Per-round choice between the adaptive tree (``K = k_use``) and the DFlash2 chain (``K = 1``) for the whole
+    forest (blog 2026-12-16: STF must never lose to DFlash2). Both shapes fill the same ``n`` verify rows per request,
+    so the drafter and the delta verify cost the same; the policy keeps the shape with the higher measured accepted
+    drafts per request-round. Each kind is seeded ``seed`` rounds (alternating), then the better one runs, and the
+    other is re-measured one round in every ``explore``. The decision reads only the accept results, identical on
+    every TP rank, so every rank picks the same K. Lossless either way (greedy tree accept)."""
+
+    def __init__(self, k_use: int, seed: int = 4, explore: int = 32, window: int = 64):
+        self.kinds = [k_use, 1] if k_use != 1 else [1]
+        self.seed, self.explore, self.window = seed, explore, window
+        self.obs = {k: [] for k in self.kinds}
+        self.rounds = 0
+        self.picks = {k: 0 for k in self.kinds}
+        self.last = self.kinds[0]
+
+    def mean(self, k: int) -> float:
+        o = self.obs[k][-self.window:]
+        return sum(a for a, _ in o) / max(1, sum(n for _, n in o))
+
+    def choose(self) -> int:
+        i = self.rounds
+        if len(self.kinds) == 1:
+            k = self.kinds[0]
+        elif i < self.seed * len(self.kinds):
+            k = self.kinds[i % len(self.kinds)]
+        else:
+            best = max(self.kinds, key=lambda q: (self.mean(q), q == self.kinds[0]))
+            other = [q for q in self.kinds if q != best][0]
+            k = other if (i % self.explore) == self.explore - 1 else best
+        self.last = k
+        self.picks[k] += 1
+        return k
+
+    def observe(self, accepted: int, requests: int) -> None:
+        self.obs[self.last].append((int(accepted), int(requests)))
+        self.rounds += 1
+
+    def stats(self) -> dict:
+        return dict(picks={str(k): v for k, v in self.picks.items()},
+                    mean_accept={str(k): round(self.mean(k), 3) for k in self.kinds})
+
+
 def assign_slots(slots: List[List[Optional[str]]], rids: Sequence[str], cap: Optional[int] = None):
     """Sticky request -> (rank, slot) placement, identical on every rank (the same batch order everywhere).
 
@@ -964,6 +1010,7 @@ def forest_worker_cls(base):
             if self.n_nodes != self.block_size:
                 raise ValueError(f"forest: {self.n_nodes} tree nodes must fill the block's {self.block_size} verify rows")
             self.k_use = int(os.environ.get(K_USE_ENV, "4"))
+            self._shape_policy = ShapePolicy(self.k_use) if os.environ.get(SHAPE_POLICY_ENV, "0") == "1" else None
             self.tree_n = 0  # the bs1 E2 round (SPYRE_DFLASH_TREE) is the base's; the forest runs upstream's body
             self.draft_model_runner = _ForestDraftRunner(self)
             self._hist = {}  # rid -> host fp32 [m, taps * H]: every committed tap row of the request
@@ -1138,7 +1185,8 @@ def forest_worker_cls(base):
             # them); "late" counts rounds where the hook did not fire (then they launch here, before the verify)
             d._after_head_d2h = (lambda: shadow_flush("hook")) if shadow_enabled() else None
             tokens, parents, depth = split_draft(
-                d, rank, world, anchors, pending, embeds, n=self.n_nodes, k_use=self.k_use, slot_rows=slot_rows,
+                d, rank, world, anchors, pending, embeds, n=self.n_nodes,
+                k_use=self._shape_policy.choose() if self._shape_policy is not None else self.k_use, slot_rows=slot_rows,
                 gather_float=gf, gather_int=gi, ctx=dict(rids=rids, prefix=prefix), timing=self._timing,
                 rows_bucket=request_bucket(len(rids)))
             if shadow_pending():
@@ -1188,6 +1236,9 @@ def forest_worker_cls(base):
             st["rounds"] += 1
             st["requests"] += bs
             st["accepted"] += int(accept.sum())
+            if self._shape_policy is not None:
+                self._shape_policy.observe(int(accept.sum()), bs)
+                st["shape_policy"] = self._shape_policy.stats()
             dev = self.device
             return (accept.to(dev), commit_lens.to(dev), bonus.to(dev), out_tokens.to(dev), None)
 
@@ -1301,7 +1352,7 @@ def forest_worker_cls(base):
 
 __all__ = [
     "SHADOW_STATS", "forget_slots", "shadow_enabled", "shadow_flush", "shadow_pending",
-    "VerifyArgmax", "agreed_freeze", "commit_choice", "commit_subset", "commit_subset_graph", "pick_rows_graph", "split_commit", "assign_slots", "request_bucket", "check_parent_first", "commit_tokens", "contiguous_slots", "enabled", "forest_worker_cls", "install_gdn_forest", "kv_moves",
+    "ShapePolicy", "VerifyArgmax", "agreed_freeze", "commit_choice", "commit_subset", "commit_subset_graph", "pick_rows_graph", "split_commit", "assign_slots", "request_bucket", "check_parent_first", "commit_tokens", "contiguous_slots", "enabled", "forest_worker_cls", "install_gdn_forest", "kv_moves",
     "move_width", "pack_trees", "retrieve_tables", "split_draft", "split_ranges", "tree_accept", "tree_mask",
     "unpack_trees",
 ]

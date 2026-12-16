@@ -292,6 +292,32 @@ def test_static_tree_batched_with_iter02_flags(setup, b, monkeypatch):
         assert paths["tree_verify_batch"] > 0, paths
 
 
+DELTA_FLAGS = {"SPYRE_GDN_TREE_DELTA": "1", "SPYRE_GDN_TREE_DELTA_DEFER": "0", "SPYRE_GDN_TREE_DELTA_SPLIT3": "1",
+               "SPYRE_DFLASH_FOREST_SPLIT_COMMIT": "0"}
+
+
+@pytest.mark.parametrize("b", [1, 2, 4])
+def test_static_tree_delta_verifier_is_lossless(setup, b, monkeypatch):
+    """EAGLE-4 through the SAME GDN verifier as the DFlash forest and STF (blog 2026-12-16): the delta form (SPLIT3
+    3-graph verify, single forest commit, split commit off); B = 1 via gdn_backend's delta branch, B > 1 via the
+    forest's delta hook. Lossless per request, the delta verify really ran, no node-path verify, no csubH commit."""
+    from sglang_spyre_backend import dflash_forest as F
+    from sglang_spyre_backend import gdn_tree_delta as gtd
+
+    for k, v in DELTA_FLAGS.items():
+        monkeypatch.setenv(k, v)
+    F.install_gdn_forest()
+    g0, s0 = gtd.VERIFY3_CALLS[0], F.SPLIT_STATS["split"]
+    pattern = [0.95, 0.3, 0.001, 0.8]
+    outs, sizes, rounds, paths = _run(setup, b, {"mode": "static"}, lambda r, q: pattern[(r + q) % len(pattern)],
+                                      f"delta{b}")
+    _assert_lossless(outs, setup["refs"])
+    assert max(len(r["seq_len"]) for r in rounds) == b
+    assert gtd.VERIFY3_CALLS[0] > g0, "the 3-graph delta verify did not run"
+    assert F.SPLIT_STATS["split"] == s0, "the split (csubH) commit ran"
+    assert paths["tree_verify"] == 0 and paths["tree_verify_batch"] == 0, paths  # no node-path verify
+
+
 def test_batched_body_buckets(setup):
     """At B > 1 the body gets B x the per-request verify / draft rows on a power-of-two ladder, so a B = 4 width-16
     verify (64 rows) runs at a 64-row bucket, not the 512-row prefill bucket; batch 1 adds nothing."""

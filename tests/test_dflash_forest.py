@@ -532,6 +532,42 @@ def test_forest_chain_k1_delta_is_lossless(models, bs):
     print(f"\nchain K=1 delta B={bs}: {getattr(worker, 'forest_stats', None)}")
 
 
+def test_shape_policy_picks_the_better_kind():
+    """ShapePolicy: seeds both kinds, then runs the one with more accepted drafts per request-round, re-measuring the
+    other one round in every ``explore``; with one kind (K = 1) it always returns it."""
+    pol = F.ShapePolicy(4, seed=2, explore=8)
+    seq = []
+    for _ in range(40):
+        k = pol.choose()
+        seq.append(k)
+        pol.observe(3 if k == 1 else 1, 1)  # the chain accepts more here
+    assert seq[:4] == [4, 1, 4, 1]
+    tail = seq[4:]
+    assert tail.count(1) > 0.8 * len(tail) and 4 in tail, seq
+    pol = F.ShapePolicy(4, seed=2, explore=8)
+    for _ in range(40):
+        k = pol.choose()
+        pol.observe(3 if k == 4 else 1, 1)
+    assert pol.picks[4] > pol.picks[1]
+    one = F.ShapePolicy(1)
+    assert {one.choose() for _ in range(5)} == {1}
+
+
+@pytest.mark.parametrize("bs", [1, 4])
+def test_forest_shape_policy_delta_is_lossless(models, bs):
+    """STF with the tree-vs-chain shape policy through the delta verifier: token-equal, both kinds ran."""
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    with _env(SPYRE_DFLASH_FOREST_SHAPE_POLICY="1", SPYRE_DFLASH_FOREST_SPLIT_COMMIT="0"):
+        want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, "delta3", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert verifies > 0 and commits > 0
+    sp = worker.forest_stats["shape_policy"]
+    assert all(v > 0 for v in sp["picks"].values()), sp
+    print(f"\nshape policy B={bs}: {sp}")
+
+
 def test_forest_b16_refill_joins_keep_drafter_width(models):
     """Refill: 6 requests join mid-decode (dead slots taken, no compaction). Token-equal, and the drafter is only
     ever seated at W = 16 (world 1, bucket 16), so serving compiles one drafter graph set."""
