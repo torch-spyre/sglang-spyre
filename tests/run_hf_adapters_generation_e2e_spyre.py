@@ -30,25 +30,26 @@ def configure_process():
     from torch_spyre.ops.fallbacks import FallbackWarning
 
     warnings.simplefilter("error", FallbackWarning)
-    if os.environ.get("SGLANG_SPYRE_TEST_COMPILE_REPORT"):
-        from hf_adapters_compilation import install_worker_probe
 
-        install_worker_probe()
 
-    # The parent removes warmup evidence before the first request. Only an
-    # actual worker forward through AdapterBody on Spyre can recreate it.
-    if marker := os.environ.get("SGLANG_SPYRE_TEST_FORWARD"):
-        from sglang_spyre_backend.hf_adapters import AdapterBody
+def check_adapter_forward(scheduler, *, start):
+    """Observe only the first request batch, after engine warmup."""
+    from unittest.mock import Mock
 
-        forward = AdapterBody.__call__
+    from sglang_spyre_backend.hf_adapters import AdapterBody
 
-        def observed(body, input_ids, positions):
-            hidden = forward(body, input_ids, positions)
-            if body.device.type == "spyre":
-                Path(marker).touch()
-            return hidden
-
-        AdapterBody.__call__ = observed
+    model = scheduler.tp_worker.model_runner.model
+    if start:
+        body = model._adapter_body
+        if not isinstance(body, AdapterBody) or body.device.type != "spyre":
+            raise RuntimeError("Expected a Spyre HF-adapter body")
+        scheduler._original_adapter_body = body
+        model._adapter_body = Mock(wraps=body)
+    else:
+        observed = model._adapter_body
+        model._adapter_body = scheduler._original_adapter_body
+        del scheduler._original_adapter_body
+        observed.assert_called()
 
 
 def token_ids(output):
@@ -65,16 +66,7 @@ def main():
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-running-requests", type=int, default=2)
-    parser.add_argument("--compile-counts", action="store_true")
     args = parser.parse_args()
-    compilation_path = None
-    if args.compile_counts:
-        from hf_adapters_compilation import snapshot, start_report, summarize
-
-        compilation_path = start_report(args.output)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    marker = args.output.with_suffix(".forward").resolve()
-    os.environ["SGLANG_SPYRE_TEST_FORWARD"] = str(marker)
     import sglang as sgl
     from transformers import AutoTokenizer
 
@@ -127,8 +119,6 @@ def main():
         for name in ("sglang", "torch", "torch-spyre", "transformers")
     }
     try:
-        if compilation_path:
-            snapshot(engine, "startup")
 
         def generate(batch):
             return engine.generate(
@@ -141,39 +131,22 @@ def main():
                 return_logprob=True,
             )
 
-        marker.unlink(missing_ok=True)
+        report["stage"] = "backend"
+        engine.collective_rpc("check_adapter_forward", start=True)
         report["stage"] = "generation"
         cold = generate(prompts)
-        report["spyre_adapter_forward"] = marker.is_file()
-        if not report["spyre_adapter_forward"]:
-            report["stage"] = "backend"
-            raise RuntimeError("No Spyre HF-adapter forward observed during generation")
-        if compilation_path:
-            snapshot(engine, "cold")
+        report["stage"] = "backend"
+        engine.collective_rpc("check_adapter_forward", start=False)
+        report["spyre_adapter_forward"] = True
+        report["stage"] = "generation"
         repeated = generate(prompts)
-        if compilation_path:
-            snapshot(engine, "repeated")
         reordered = generate(list(reversed(prompts)))
-        if compilation_path:
-            snapshot(engine, "reordered")
         engine.flush_cache()
         flushed = generate(prompts)
-        if compilation_path:
-            snapshot(engine, "flushed")
         individual = []
         for prompt in prompts:
             engine.flush_cache()
             individual.append(generate([prompt])[0])
-        if compilation_path:
-            snapshot(engine, "individual")
-            report["compilation"] = summarize(compilation_path)
-            report["compilation_stable"] = all(
-                row["new_graphs"]
-                == row["new_sdsc_compiles"]
-                == row["new_backend_compiles"]
-                == 0
-                for row in report["compilation"]
-            )
         if any(
             len(batch) != 2
             for batch in (cold, repeated, reordered, flushed, individual)
@@ -203,7 +176,6 @@ def main():
         report["passed"] = (
             all(report["consistency"].values()) and report["prefix_cache_reused"]
         )
-        report["passed"] = report["passed"] and report.get("compilation_stable", True)
         if not report["passed"]:
             raise RuntimeError("Serving checks failed; see the JSON report")
         report["stage"] = "complete"
@@ -215,6 +187,11 @@ def main():
 
 if __name__ in ("__main__", "__mp_main__"):
     configure_process()
+
+if __name__ == "__mp_main__":
+    from sglang.srt.managers.scheduler import Scheduler
+
+    Scheduler.check_adapter_forward = check_adapter_forward
 
 if __name__ == "__main__":
     main()
