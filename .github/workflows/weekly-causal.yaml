@@ -13,11 +13,11 @@ on:
       top_k_downloads:
         description: Weekly models by downloads (0 disables this ranking)
         type: string
-        default: "1000"
+        default: "4"
       top_k_trending:
         description: Weekly models by trending score (0 disables this ranking)
         type: string
-        default: "1000"
+        default: "4"
 
 permissions:
   contents: read

@@ -4,10 +4,10 @@
 Tuesday at 02:17 UTC and on manual dispatch only. It does not run on PRs.
 In Actions, choose **Run workflow** and select:
 
-- `weekly` (default): HF adapters' generative catalog, including curated and
-  registered checkpoints plus the top 1,000 by downloads and top 1,000 by
-  trending score. The two limits apply before deduplication. Set either to
-  zero to disable that ranking; with both zero the named checkpoints still run.
+- `weekly` (default): manual runs include curated and registered checkpoints
+  plus the top 4 by downloads and top 4 by trending score before deduplication.
+  Set both limits to `1000` to match the Tuesday schedule. Set either to `0`
+  to disable that ranking.
 - `all`: the three [pinned smoke cases](../tests/weekly_causal.json).
 - `qwen3`, `granite` or `opt`: one pinned smoke case.
 
