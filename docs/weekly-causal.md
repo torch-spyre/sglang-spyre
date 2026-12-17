@@ -10,9 +10,10 @@ It uses a job-local Hub cache and public snapshots, with no database or gated
 model credentials. [Setup](../.github/scripts/weekly-causal.sh) installs the
 locked SGLang stack and HF adapters extra in a project venv, builds torch-spyre
 against the runner RPMs, and applies the SGLang patches to that venv.
-The CI torch-spyre SHA comes from [HF weekly's x1 run](https://github.com/torch-spyre/hf-adapters/actions/runs/49031736086);
-the development lock targets older RPMs. When changing the image, check
-`runner.txt` and `packages.txt` and validate the CI pin with a manual run.
+The CI torch-spyre SHA comes from the checkout bundled with the runner,
+so it follows changes to the image's headers. The development lock targets
+older RPMs. Compare `runner.txt` and `packages.txt` across runs to identify
+runtime changes.
 
 ## What passes
 

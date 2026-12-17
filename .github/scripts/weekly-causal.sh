@@ -18,9 +18,10 @@ if [[ "$1" == run ]]; then
     exec .venv/bin/python tests/weekly_causal.py --family "$FAMILY" --output "$RESULTS"
 fi
 
-# The Dec 12 HF weekly x1 run used this commit with the image's 2.1.0_rc RPMs.
-# The development lock targets older RPMs. Build only this extension separately.
-revision=688e6b923166b167b14bc15de349095d13ed6881
+# Follow the image's exact source/RPM pair, not a moving branch. The
+# development lock targets older RPMs with a different header layout.
+baked=/home/senuser/torch-spyre
+revision=$(git -c safe.directory="$baked" -C "$baked" rev-parse --verify HEAD)
 {
     echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
     echo "runner=$RUNNER_NAME image=image_torch_spyre torch-spyre=$revision"
