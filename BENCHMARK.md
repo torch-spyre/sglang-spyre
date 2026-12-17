@@ -1,5 +1,50 @@
 # Spyre parity benchmark
 
+## Granite-3.3-8B TP4 serving vs vLLM (2026-12-16)
+
+spyre-inference's `serve_granite33-8b_tp4_cics` recipe: `ibm-granite/granite-3.3-8b-instruct`
+(revision `51dd4bc`), TP4, 4 concurrent requests, chunked prefill 512, 100 prompts from a
+CICS-like trace, `--ignore-eos`. The client is the same `vllm bench serve` for both servers.
+vLLM is 0.34.0 + spyre-inference `3e880fc` with the recipe's own flags. Both ran on one pod
+(cards 0000:71/75/76/77, NUMA node 0). Each pass is preceded by one warm-up pass.
+
+SGLang serve command:
+
+```
+SPYRE_DEVICE_LM_HEAD=1 SPYRE_DEVICE_EMBED=1 SPYRE_GUARD_SKIP=1 \
+python -m sglang_spyre_backend.launch_server --model-path ibm-granite/granite-3.3-8b-instruct \
+  --tp-size 4 --max-running-requests 4 --chunked-prefill-size 512 --context-length 8192 \
+  --max-total-tokens 131072 --enable-mixed-chunk --device cpu --skip-server-warmup
+```
+
+At `--tp-size 4` the platform also applies two host defaults:
+- It binds the server to the cards' NUMA node and splits the threads over that node's cores
+  (`SPYRE_NUMA_BIND=0` opts out).
+- It sets spyre-comms all-reduce ranges so 4 MiB messages use ReduceScatterAllGather
+  (`SPYRE_TP4_AR_RANGES=0` opts out).
+
+Neither default changes the generated tokens. On the 20-prompt greedy gate both configurations
+give 15 exact matches against vLLM and 5 near-ties, with 0 real divergences.
+
+The vLLM "same env" leg runs vLLM with the same NUMA bind and all-reduce ranges, set by hand.
+
+Three triples, each one vLLM default leg, one vLLM same-env leg and one SGLang leg, alternating order
+(SGLang with the defaults above and no extra env). Output tok/s, TTFT p50/p99, TPOT p50 and ITL p50 in ms:
+
+| triple | vLLM default | vLLM same env | SGLang | SGLang / default | SGLang / same env |
+|---|---|---|---|---:|---:|
+| 1 | 56.61, 532/1877, 66.3, 59.9 | 61.02, 453/1489, 61.8, 56.0 | 62.79, 461/1524, 60.0, 53.9 | 1.109 | 1.029 |
+| 2 | 53.08, 536/1362, 68.4, 61.8 | 61.09, 464/1312, 61.7, 56.2 | 61.37, 468/1333, 61.4, 54.6 | 1.156 | 1.005 |
+| 3 | 57.21, 525/1658, 65.5, 58.9 | 61.34, 463/1312, 61.2, 55.9 | 62.75, 471/1339, 60.0, 53.8 | 1.097 | 1.023 |
+
+- Against vLLM default, SGLang is ahead on every metric in every triple.
+- Against vLLM with the same host settings, SGLang is ahead on throughput, TPOT and ITL.
+- TTFT is slightly behind the same-env leg: +4 to +8 ms at p50 and +21 to +35 ms at p99.
+  - Both stacks run the same number of prefill chunks.
+  - A SGLang 512-row mixed step is device-bound (233 ms, 211 ms of it device-busy) and a few ms
+    longer than vLLM's, and each chunk on a request's path adds that difference.
+
+
 ## SGLang vs vLLM on five MMLU items (2026-11-01)
 
 The machine-readable record is
