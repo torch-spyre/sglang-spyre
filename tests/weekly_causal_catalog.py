@@ -99,8 +99,10 @@ def resolve(row, api):
 
     if getattr(config, "quantization_config", None):
         return None, "quantized"
-    if config.is_encoder_decoder or getattr(config, "vision_config", None) is not None:
-        return None, "not_dense_text"
+    if getattr(config, "vision_config", None) is not None:
+        return None, "multimodal"
+    if config.is_encoder_decoder:
+        return None, "encoder_decoder"
     try:
         adapter = resolve_adapter_for_config(config, checkpoint=model)
     except SpyreNoAdapterError:
