@@ -42,14 +42,28 @@ The engine serves prompts of 120 and 200 tokens through the HF adapters
 Transformers wrapper and Spyre paged attention. The probe requires a worker
 forward after warmup, 16 greedy tokens per request with finite log probabilities,
 prefix reuse and identical token IDs on repeat, reorder, cache flush and
-individual requests. It tests the engine API, not HTTP. A separate stock HF
-FP32 process scores each served token given its actual prefix. All 32 top-1
-choices must match.
+individual requests. It tests the engine API, not HTTP.
 
-A failed checkpoint leaves the remaining cases running. Device loss or a
+The weekly scan records validation failures as coverage results. A green job
+means the scan completed; use the report to see which checkpoints passed.
+The standalone serving probe still exits nonzero on a failed check.
+
+- **Serving consistency:** the first token that differs from the original
+  batch is shown for each affected request and phase. Reordered responses
+  are matched to the original prompt order.
+- **Numerical agreement:** a separate stock HF FP32 process scores every
+  distinct continuation given its actual prefix, even if serving consistency
+  failed. A passing checkpoint must match all 32 top-1 choices in every
+  phase. Short or non-finite generations fail validation without CPU scoring.
+
+The summary shows the first CPU mismatch, the served token's CPU rank
+(1 is best) and the logit gap (CPU best minus served token). Requests and
+token positions start at 1 in Actions and 0 in JSON. One checkpoint can
+have several failure reasons but contributes only once to the failure count.
+
+Execution errors and unattempted cases still fail the run. Device loss or a
 worker group that cannot be cleaned up stops that batch. The report checks
-returned model IDs and revisions against the plan. Failures and unattempted
-cases (including missing batches) fail the run; discovery skips do not.
+model IDs and revisions against the plan, including missing batches.
 
 Actions retains these artifacts for 35 days:
 
@@ -58,7 +72,7 @@ Actions retains these artifacts for 35 days:
 - `causal-serving-generative-x1-shard-NNN`: batch results, numbered case
   directories with logs and responses, and runner and package versions.
 - `weekly-causal-report`: combined `summary.json` with every catalog entry,
-  status counts and a breakdown by reason.
+  status counts, overlapping reasons and per-phase `scores` for scored models.
 
 ## Reproduce
 

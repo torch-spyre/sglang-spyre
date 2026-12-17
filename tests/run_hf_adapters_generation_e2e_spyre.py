@@ -63,11 +63,30 @@ def token_ids(output):
     return [item[1] for item in probabilities]
 
 
+def serving_sequences(report):
+    """Return every phase in the original prompt order."""
+    phases = {
+        "batched": report["cold"],
+        "repeat": report["repeated"],
+        "order": report["reordered"][::-1],
+        "flush": report["flushed"],
+        "individual": report["individual"],
+    }
+    if any(len(batch) != 2 for batch in phases.values()):
+        raise ValueError("Expected two responses in every serving phase")
+    return {name: [token_ids(o) for o in batch] for name, batch in phases.items()}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-running-requests", type=int, default=2)
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Return complete but inconsistent generations for weekly CPU scoring",
+    )
     args = parser.parse_args()
     import sglang as sgl
     from transformers import AutoTokenizer
@@ -149,11 +168,6 @@ def main():
         for prompt in prompts:
             engine.flush_cache()
             individual.append(generate([prompt])[0])
-        if any(
-            len(batch) != 2
-            for batch in (cold, repeated, reordered, flushed, individual)
-        ):
-            raise ValueError("Expected two responses in every serving phase")
         report["stage"] = "consistency"
         report.update(
             cold=cold,
@@ -161,24 +175,27 @@ def main():
             reordered=reordered,
             flushed=flushed,
             individual=individual,
-            consistency={
-                "repeat": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in repeated],
-                "order": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in reversed(reordered)],
-                "flush": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in flushed],
-                "individual": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in individual],
-            },
             prefix_cache_reused=any(
                 o["meta_info"].get("cached_tokens", 0) >= 128 for o in repeated
             ),
         )
+        try:
+            phases = serving_sequences(report)
+        except ValueError as exc:
+            if not args.report_only:
+                raise
+            # Short or non-finite generations are validation failures but
+            # cannot be used as complete teacher-forced continuations.
+            report.update(stage="invalid_output", passed=False, error=str(exc))
+            return
+        batched = phases.pop("batched")
+        report["consistency"] = {
+            name: outputs == batched for name, outputs in phases.items()
+        }
         report["passed"] = (
             all(report["consistency"].values()) and report["prefix_cache_reused"]
         )
-        if not report["passed"]:
+        if not report["passed"] and not args.report_only:
             raise RuntimeError("Serving checks failed; see the JSON report")
         report["stage"] = "complete"
     finally:

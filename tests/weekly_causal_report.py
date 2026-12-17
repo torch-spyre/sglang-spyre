@@ -7,6 +7,49 @@ from collections import Counter
 from pathlib import Path
 
 
+def validation_details(rows):
+    """Show the first differing token per request and the first CPU miss per phase."""
+    consistency = []
+    numerical = []
+    for row in rows:
+        for phase, score in row.get("scores", {}).items():
+            # Identical continuations have identical CPU comparisons.
+            if phase != "batched" and not score["divergences"]:
+                continue
+            for d in score["divergences"]:
+                consistency.append(
+                    f"| {row['model']} | {phase} | {d['request'] + 1} | {d['step'] + 1} "
+                    f"| {d['batched']} ({d['batched_cpu_rank']}, {d['batched_logit_gap']:.4f}) "
+                    f"| {d['served']} ({d['cpu_rank']}, {d['logit_gap']:.4f}) | {d['expected']} |"
+                )
+            if d := score["first_mismatch"]:
+                numerical.append(
+                    f"| {row['model']} | {phase} | {score['matched']}/{score['total']} "
+                    f"| {d['request'] + 1} | {d['step'] + 1} | {d['served']} | {d['expected']} "
+                    f"| {d['cpu_rank']} | {d['logit_gap']:.4f} | {score['max_logit_gap']:.4f} |"
+                )
+    lines = []
+    if consistency:
+        lines += [
+            "",
+            "### Serving consistency — first divergence",
+            "",
+            "| Model | Phase | Request | Token | Batched (rank, gap) | Phase (rank, gap) | CPU top-1 |",
+            "|---|---|---|---|---|---|---|",
+            *consistency,
+        ]
+    if numerical:
+        lines += [
+            "",
+            "### CPU FP32 — first mismatch per distinct output",
+            "",
+            "| Model | Phase | Matched | Request | Token | Served | CPU top-1 | CPU rank | Gap | Max gap |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+            *numerical,
+        ]
+    return lines
+
+
 def collect(root):
     plan = root / "causal-catalog"
     catalog = json.loads((plan / "catalog.json").read_text())
@@ -27,7 +70,7 @@ def collect(root):
             result = by_model.pop(case["model"], None)
             if result is None or result["revision"] != case["revision"]:
                 result = case | {"status": "unattempted", "stage": "missing_result"}
-            if result["status"] not in {"pass", "fail", "unattempted"}:
+            if result["status"] not in {"pass", "fail", "error", "unattempted"}:
                 raise ValueError(f"Invalid result in {batch}: {result['status']}")
             rows.append(result | {"batch": batch})
         if by_model:
@@ -35,7 +78,12 @@ def collect(root):
     if planned:
         raise ValueError(f"Checkpoints missing from batches: {list(planned)}")
     counts = Counter(row["status"] for row in rows)
-    stages = Counter(row["stage"] for row in rows if row["status"] != "pass")
+    stages = Counter(
+        reason
+        for row in rows
+        if row["status"] != "pass"
+        for reason in (row.get("failures") or [row["stage"]])
+    )
     return {
         "snapshot_date": catalog["snapshot_date"],
         "scanner_revision": catalog["scanner_revision"],
@@ -54,19 +102,21 @@ def main(root):
         "",
         (
             f"{len(report['rows'])} checkpoints · {counts['pass']} passed · "
-            f"{counts['fail']} failed · {counts['skip']} skipped · "
+            f"{counts['fail']} failed validation · {counts['skip']} skipped · "
+            f"{counts['error']} errors · "
             f"{counts['unattempted']} unattempted"
         ),
     ]
     if report["stages"]:
-        lines += ["", "| Reason | Checkpoints |", "|---|---:|"]
+        lines += ["", "| Reason (can overlap) | Checkpoints |", "|---|---:|"]
         lines.extend(f"| {k} | {n} |" for k, n in report["stages"].most_common())
+    lines.extend(validation_details(report["rows"]))
     text = "\n".join(lines) + "\n"
     print(text)
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as stream:
             stream.write(text)
-    return int(bool(counts["fail"] or counts["unattempted"]))
+    return int(bool(counts["error"] or counts["unattempted"]))
 
 
 if __name__ == "__main__":

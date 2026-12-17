@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,13 +11,17 @@ import weekly_causal as scan
 from run_hf_adapters_generation_e2e_spyre import token_ids
 from weekly_causal_catalog import unsupported_reason
 from weekly_causal_report import collect
+from weekly_causal_report import main as report_main
 
 
-def test_reference_uses_the_served_prefix(tmp_path):
+def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
+    tmp_path, monkeypatch
+):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     from weekly_causal_reference import main
 
+    torch.manual_seed(42)
     model = transformers.OPTForCausalLM(
         transformers.OPTConfig(
             vocab_size=32,
@@ -31,35 +34,123 @@ def test_reference_uses_the_served_prefix(tmp_path):
     ).eval()
     model.save_pretrained(tmp_path)
     prompt = [2, 6, 7]
-    seq = prompt.copy()
-    with torch.inference_mode():
+
+    @torch.inference_mode()
+    def generate(inject_error):
+        seq = prompt.copy()
         for step in range(16):
-            best = model(torch.tensor([seq])).logits[0, -1].argmax().item()
-            seq.append((best + int(step == 3)) % 32)
-    response = {
-        "meta_info": {"output_token_logprobs": [[-0.1, t] for t in seq[len(prompt) :]]}
-    }
-    report = tmp_path / "serving.json"
-    report.write_text(
-        json.dumps(
-            {
-                "model": str(tmp_path),
-                "input_ids": [prompt, prompt],
-                "cold": [response, response],
+            scores = model(torch.tensor([seq])).logits[0, -1]
+            best, second = scores.topk(2).indices.tolist()
+            seq.append(second if inject_error and step == 3 else best)
+        return {
+            "meta_info": {
+                "output_token_logprobs": [[-0.1, t] for t in seq[len(prompt) :]]
             }
-        )
+        }
+
+    correct, wrong = generate(False), generate(True)
+    batch = [correct, wrong]
+
+    def stage(command, log, deadline, env):
+        if log.stem == "download":
+            (log.parent / "snapshot.txt").write_text(str(tmp_path))
+        elif log.stem == "startup":
+            assert "--report-only" in command
+            scan.write_json(
+                command[-1],
+                {
+                    "model": str(tmp_path),
+                    "input_ids": [prompt, prompt],
+                    "stage": "complete",
+                    "spyre_adapter_forward": True,
+                    "passed": False,
+                    "prefix_cache_reused": True,
+                    "consistency": {
+                        "repeat": True,
+                        "order": True,
+                        "flush": True,
+                        "individual": False,
+                    },
+                    "cold": batch,
+                    "repeated": batch,
+                    "reordered": batch[::-1],
+                    "flushed": batch,
+                    "individual": [correct, correct],
+                },
+            )
+        else:
+            main(*command[1:])
+
+    monkeypatch.setattr(scan, "run_stage", stage)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    case = {"model": "tiny-opt", "revision": "a" * 40}
+    plan = tmp_path / "causal-catalog"
+    plan.mkdir()
+    scan.write_json(
+        plan / "catalog.json",
+        {
+            "snapshot_date": "2026-12-17",
+            "scanner_revision": "scanner",
+            "batches": ["one"],
+            "cases": [case],
+            "skipped": [],
+        },
     )
-    reference = tmp_path / "reference.json"
-    main(report, reference)
-    result = scan.score(json.loads(reference.read_text()))
-    assert result["matched"] == 30
-    assert result["first_mismatch"]["step"] == 3
+    scan.write_json(plan / "one.json", [case])
+    assert scan.sweep([case], tmp_path / "causal-serving-one", 30) == 0
+    assert report_main(tmp_path) == 0
+    report = json.loads((tmp_path / "summary.json").read_text())
+    assert report["counts"] == {"fail": 1}
+    assert report["stages"] == {"consistency": 1, "mismatch": 1}
+    scores = report["rows"][0]["scores"]
+    assert scores["batched"]["matched"] == 31
+    assert scores["order"] == scores["batched"]
+    mismatch = scores["batched"]["first_mismatch"]
+    assert (mismatch["request"], mismatch["step"], mismatch["cpu_rank"]) == (1, 3, 2)
+    assert mismatch["logit_gap"] > 0
+    assert scores["individual"]["matched"] == 32
+    (divergence,) = scores["individual"]["divergences"]
+    assert divergence["batched"] == mismatch["served"]
+    assert divergence["cpu_rank"] == 1
+    assert divergence["logit_gap"] == 0
+    markdown = (tmp_path / "summary.md").read_text()
+    assert "tiny-opt | individual | 2 | 4" in markdown
+    assert "tiny-opt | batched | 31/32 | 2 | 4" in markdown
 
 
 @pytest.mark.parametrize("values", [[0.0] * 15, [0.0] * 15 + [float("nan")]])
 def test_rejects_short_or_nonfinite_responses(values):
     with pytest.raises(ValueError):
         token_ids({"meta_info": {"output_token_logprobs": [[p, 1] for p in values]}})
+
+
+@pytest.mark.parametrize(
+    "stage,status,exit_code",
+    [("invalid_output", "fail", 0), ("infrastructure", "error", 1)],
+)
+def test_unscorable_output_vs_device_loss_on_last_model(
+    tmp_path, monkeypatch, stage, status, exit_code
+):
+    def run(command, log, deadline, env):
+        if log.stem == "download":
+            (log.parent / "snapshot.txt").write_text("snapshot")
+            return
+        assert log.stem == "startup"
+        if stage == "infrastructure":
+            raise scan.DeviceUnavailable("card lost")
+        scan.write_json(
+            command[-1],
+            {
+                "spyre_adapter_forward": True,
+                "stage": stage,
+                "error": "short response",
+            },
+        )
+
+    monkeypatch.setattr(scan, "run_stage", run)
+    assert scan.sweep([{"model": "last"}], tmp_path, 30) == exit_code
+    (result,) = json.loads((tmp_path / "summary.json").read_text())
+    assert (result["status"], result["stage"]) == (status, stage)
 
 
 def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatch):
@@ -71,17 +162,39 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
         elif log.stem == "startup":
             if checkpoint == "lost":
                 raise scan.DeviceUnavailable("card lost")
-            Path(command[-1]).write_text(
-                json.dumps({"spyre_adapter_forward": True, "passed": True})
+            scan.write_json(
+                command[-1],
+                {
+                    "spyre_adapter_forward": True,
+                    "stage": "complete",
+                    "passed": True,
+                    "prefix_cache_reused": True,
+                    "consistency": {
+                        "repeat": True,
+                        "order": True,
+                        "flush": True,
+                        "individual": True,
+                    },
+                },
             )
         else:
             served = [0] * 16
             if checkpoint == "wrong":
                 served[3] = 1
-            Path(command[-1]).write_text(
-                json.dumps(
-                    [{"served": served, "expected": [0] * 16, "max_logit_gap": 0.5}] * 2
-                )
+            batch = [
+                {
+                    "served": served,
+                    "expected": [0] * 16,
+                    "cpu_ranks": [1 + x for x in served],
+                    "logit_gaps": [0.5 * x for x in served],
+                }
+            ] * 2
+            scan.write_json(
+                command[-1],
+                {
+                    k: batch
+                    for k in ("batched", "repeat", "order", "flush", "individual")
+                },
             )
 
     monkeypatch.setattr(scan, "run_stage", stage)
@@ -91,7 +204,7 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
     ]
     assert scan.sweep(cases, tmp_path, 30) == 1
     rows = json.loads((tmp_path / "summary.json").read_text())
-    assert [r["status"] for r in rows] == ["fail", "pass", "fail", "unattempted"]
+    assert [r["status"] for r in rows] == ["fail", "pass", "error", "unattempted"]
     assert rows[0]["stage"] == "mismatch"
     assert rows[0]["serving"] == "pass"
     assert rows[2]["stage"] == "infrastructure"
@@ -155,6 +268,7 @@ def test_report_reconciles_partial_batches_and_skips(tmp_path):
     assert report["counts"] == {"pass": 1, "fail": 1, "skip": 1, "unattempted": 2}
     assert report["stages"] == {"moe": 1, "missing_result": 2, "mismatch": 1}
     assert report["rows"][-1]["batch"] == "lost"
+    assert report_main(tmp_path) == 1
 
     # An equally sized shard with a duplicated checkpoint must not hide a gap.
     scan.write_json(plan / "lost.json", cases[:1])

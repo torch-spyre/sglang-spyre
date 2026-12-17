@@ -11,6 +11,8 @@ import time
 import traceback
 from pathlib import Path
 
+from weekly_causal_report import validation_details
+
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "weekly_causal.json"
 
@@ -125,25 +127,69 @@ def run_stage(command, log, deadline, env):
         raise RuntimeError(f"Exit {code}; see {log.name}")
 
 
-def score(comparisons):
-    if len(comparisons) != 2 or any(
-        len(row["served"]) != 16 or len(row["expected"]) != 16 for row in comparisons
-    ):
-        raise ValueError("Incomplete CPU reference")
-    mismatches = [
-        {"request": request, "step": step, "served": actual, "expected": expected}
-        for request, row in enumerate(comparisons)
-        for step, (actual, expected) in enumerate(
-            zip(row["served"], row["expected"], strict=True)
-        )
-        if actual != expected
-    ]
+def score(comparisons, batched):
+    """Summarize a phase against CPU and the first batch, using zero-based indices."""
+    mismatches = []
+    divergences = []
+    for request, row in enumerate(comparisons):
+        if any(
+            len(row[k]) != 16 for k in ("served", "expected", "cpu_ranks", "logit_gaps")
+        ):
+            raise ValueError("Incomplete CPU reference")
+        baseline = batched[request]
+        diverged = False
+        for step, token in enumerate(row["served"]):
+            mismatch = token != row["expected"][step]
+            diverges = not diverged and token != baseline["served"][step]
+            if not mismatch and not diverges:
+                continue
+            detail = {
+                "request": request,
+                "step": step,
+                "served": token,
+                "expected": row["expected"][step],
+                "cpu_rank": row["cpu_ranks"][step],
+                "logit_gap": row["logit_gaps"][step],
+            }
+            if mismatch:
+                mismatches.append(detail)
+            if diverges:
+                diverged = True
+                divergences.append(
+                    detail
+                    | {
+                        "batched": baseline["served"][step],
+                        "batched_cpu_rank": baseline["cpu_ranks"][step],
+                        "batched_logit_gap": baseline["logit_gaps"][step],
+                    }
+                )
     return {
         "matched": 32 - len(mismatches),
         "total": 32,
         "first_mismatch": mismatches[0] if mismatches else None,
-        "max_logit_gap": max(row["max_logit_gap"] for row in comparisons),
+        "max_logit_gap": max(max(row["logit_gaps"]) for row in comparisons),
+        "divergences": divergences,
     }
+
+
+def record_validation(row, comparisons):
+    phases = {"batched", *row["consistency"]}
+    if set(comparisons) != phases or any(
+        len(batch) != 2 for batch in comparisons.values()
+    ):
+        raise ValueError("Incomplete CPU reference")
+    scores = {
+        name: score(batch, comparisons["batched"])
+        for name, batch in comparisons.items()
+    }
+    row["scores"] = scores
+    row["reference"] = (
+        "fail" if any(s["first_mismatch"] for s in scores.values()) else "pass"
+    )
+    if row["reference"] == "fail":
+        row["failures"].append("mismatch")
+    row["status"] = "fail" if row["failures"] else "pass"
+    row["stage"] = row["failures"][0] if row["failures"] else "complete"
 
 
 def evaluate(row, directory, timeout, cache=None):
@@ -175,6 +221,7 @@ def evaluate(row, directory, timeout, cache=None):
             "startup",
             [
                 HERE / "run_hf_adapters_generation_e2e_spyre.py",
+                "--report-only",
                 "--model",
                 snapshot,
                 "--output",
@@ -182,16 +229,28 @@ def evaluate(row, directory, timeout, cache=None):
             ],
         )
         result = json.loads(report.read_text())
-        if not result.get("spyre_adapter_forward") or not result.get("passed"):
-            raise ValueError("Missing successful Spyre adapter report")
-        row["serving"] = "pass"
+        if not result.get("spyre_adapter_forward"):
+            raise ValueError("Missing Spyre adapter forward")
+        if result["stage"] == "invalid_output":
+            row.update(
+                status="fail",
+                stage="invalid_output",
+                serving="fail",
+                error=result["error"],
+            )
+            return
+        if result["stage"] != "complete":
+            raise ValueError("Incomplete Spyre adapter report")
+        row["consistency"] = result["consistency"]
+        row["prefix_cache_reused"] = result["prefix_cache_reused"]
+        row["failures"] = []
+        if not all(row["consistency"].values()):
+            row["failures"].append("consistency")
+        if not row["prefix_cache_reused"]:
+            row["failures"].append("prefix_cache")
+        row["serving"] = "fail" if row["failures"] else "pass"
         run("reference", [HERE / "weekly_causal_reference.py", report, reference])
-        row.update(score(json.loads(reference.read_text())))
-        row["reference"] = "pass" if row["matched"] == row["total"] else "fail"
-        row.update(
-            status=row["reference"],
-            stage="complete" if row["reference"] == "pass" else "mismatch",
-        )
+        record_validation(row, json.loads(reference.read_text()))
     except (
         OSError,
         ValueError,
@@ -215,7 +274,8 @@ def evaluate(row, directory, timeout, cache=None):
             stage = f"{stage} timeout"
         if isinstance(exc, DeviceUnavailable):
             stage = "infrastructure"
-        row.update(status="fail", stage=stage, error=str(exc))
+        row.setdefault("failures", []).append(stage)
+        row.update(status="error", stage=stage, error=str(exc))
         traceback.print_exc()
     finally:
         row["elapsed_seconds"] = round(time.monotonic() - started, 2)
@@ -225,22 +285,30 @@ def evaluate(row, directory, timeout, cache=None):
 def summary(rows):
     counts = {
         status: sum(r["status"] == status for r in rows)
-        for status in ("pass", "fail", "unattempted")
+        for status in ("pass", "fail", "error", "unattempted")
     }
     lines = [
         "## Weekly causal serving",
         "",
         " · ".join(f"{count} {key}" for key, count in counts.items()),
         "",
-        "| Model | Serving | CPU FP32 | Top-1 | Result | Stage | Seconds |",
-        "|---|---|---|---|---|---|---|",
+        "| Model | Serving | CPU FP32 | Batched | Individual | Result | Reason | Seconds |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
-        matches = f"{r['matched']}/{r['total']}" if "matched" in r else "—"
+        scores = r.get("scores", {})
+        matches = " | ".join(
+            f"{scores[name]['matched']}/{scores[name]['total']}"
+            if name in scores
+            else "—"
+            for name in ("batched", "individual")
+        )
+        reasons = ", ".join(r.get("failures", [])) or r["stage"]
         lines.append(
             f"| {r['model']} | {r['serving']} | {r['reference']} | {matches} "
-            f"| {r['status']} | {r['stage']} | {r.get('elapsed_seconds', '—')} |"
+            f"| {r['status']} | {reasons} | {r.get('elapsed_seconds', '—')} |"
         )
+    lines.extend(validation_details(rows))
     return "\n".join(lines) + "\n"
 
 
@@ -279,7 +347,7 @@ def sweep(cases, output, timeout):
     if summary_path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary_path, "a") as stream:
             stream.write(markdown)
-    return 0 if all(row["status"] == "pass" for row in rows) else 1
+    return int(any(row["status"] in {"error", "unattempted"} for row in rows))
 
 
 def main():
