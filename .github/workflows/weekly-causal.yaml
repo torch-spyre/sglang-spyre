@@ -31,7 +31,7 @@ env:
 
 jobs:
   generate-matrix:
-    runs-on: [x86_64, spyre_pf_x0, linux, image_spyre_backend]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}

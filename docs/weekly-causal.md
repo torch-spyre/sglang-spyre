@@ -13,9 +13,9 @@ In Actions, choose **Run workflow** and select:
 
 ## Discovery and execution
 
-The repository needs access to both existing HF adapters runner groups.
-The [planner](../tests/weekly_causal_catalog.py) runs on the cardless
-`spyre_pf_x0, image_spyre_backend` runner. It checks out HF adapters at
+The [planner](../tests/weekly_causal_catalog.py) runs on GitHub-hosted Ubuntu.
+Only serving needs access to the HF adapters Spyre runners. The planner checks
+out HF adapters at
 `HF_SCANNER_REVISION` and uses that checkout's lock, weekly `fetch_and_filter`,
 CSV sink and generative batch helper. The optional `HF_TOKEN` repository
 secret raises Hub rate limits during discovery. No ClickHouse setup is needed.
