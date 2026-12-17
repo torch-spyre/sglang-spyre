@@ -167,6 +167,14 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         if getattr(server_args, "watchdog_timeout", 300) < 3600:
             server_args.watchdog_timeout = 3600
 
+        # Deterministic CP-SAT plans (spyre_compile_guard) only where they are needed: the GDN delta verify of
+        # Qwen3.5-style hybrids lowers wrongly under some multi-worker plans. Every other model compiles with
+        # torch-spyre's default planner, as vLLM does. Set before the ranks spawn; they inherit it.
+        import os
+
+        if "SPYRE_COMPILE_DETERMINISTIC" not in os.environ and _gdn_model(server_args):
+            os.environ["SPYRE_COMPILE_DETERMINISTIC"] = "1"
+
         self._configure_tensor_parallel(server_args)
 
     @staticmethod
@@ -640,3 +648,32 @@ def _bind_to_card_numa_node(
         except (OSError, ValueError):
             physical += 1
     return node, physical
+
+
+_GDN_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text", "qwen3_next")
+
+
+def _gdn_model(server_args) -> bool:
+    """True when the served model (or its text config) has Gated DeltaNet layers: a Qwen3.5 / Qwen3-Next model
+    type or ``linear_attention`` in ``layer_types``. Reads only ``config.json``; False if it cannot be read."""
+    import json
+    import os
+
+    path = getattr(server_args, "model_path", None)
+    if not path:
+        return False
+    try:
+        if os.path.isdir(path):
+            cfg_path = os.path.join(path, "config.json")
+        else:
+            from transformers.utils import cached_file
+
+            cfg_path = cached_file(path, "config.json", revision=getattr(server_args, "revision", None))
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    for c in (cfg, cfg.get("text_config") or {}):
+        if c.get("model_type") in _GDN_MODEL_TYPES or "linear_attention" in (c.get("layer_types") or []):
+            return True
+    return False

@@ -17,6 +17,7 @@ from sglang_spyre_backend import spyre_compile_guard
 snap, where, images = sys.argv[1], sys.argv[2], sys.argv[3:]
 on_card = where != "cpu"
 if on_card:
+    os.environ.setdefault("SPYRE_COMPILE_DETERMINISTIC", "1")  # this probe keeps the fixed CP-SAT plans
     spyre_compile_guard.set_env_defaults()
 import torch  # noqa: E402
 
