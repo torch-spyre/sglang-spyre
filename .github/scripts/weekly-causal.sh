@@ -35,15 +35,13 @@ revision=688e6b923166b167b14bc15de349095d13ed6881
 uv lock --check --python 3.12
 # The compatibility patches edit installed files; avoid hard links to uv's cache.
 uv sync --locked --python 3.12 --extra hf-adapters --no-install-package torch-spyre --link-mode copy
-src=/home/senuser/torch-spyre
-git -C "$src" fetch origin "$revision"
-git -C "$src" checkout --detach "$revision"
-git -C "$src" submodule update --init --recursive
-test "$(git -C "$src" rev-parse HEAD)" = "$revision"
+# The baked source belongs to the image builder. Let uv fetch this SHA into
+# runner-owned storage so the build never has to modify that checkout.
 echo 'torch==2.14.1+cpu' > "$RUNNER_TEMP/build-constraints.txt"
 USE_SPYRE_PROFILER=0 uv pip install --python .venv/bin/python --no-deps \
     --index https://download.pytorch.org/whl/cpu \
-    --build-constraints "$RUNNER_TEMP/build-constraints.txt" "$src"
+    --build-constraints "$RUNNER_TEMP/build-constraints.txt" \
+    "git+https://github.com/torch-spyre/torch-spyre.git@$revision"
 
 .venv/bin/python -m sglang_oot_patches.apply
 .venv/bin/python - <<'PY' | tee "$RESULTS/packages.txt"
