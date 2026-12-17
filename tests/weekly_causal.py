@@ -112,7 +112,7 @@ def resolve_snapshot(case):
     return snapshot_for(case), "temporary"
 
 
-def download(case, directory):
+def resolve_checkpoint(case, directory):
     snapshot, source = resolve_snapshot(case)
     write_json(directory / "snapshot.json", {"path": str(snapshot), "source": source})
 
@@ -262,7 +262,7 @@ def evaluate(row, directory, timeout, cache=None):
         run_stage(command, directory / f"{stage}.log", deadline, env)
 
     try:
-        run("download", [__file__, "--fetch", "--output", directory])
+        run("resolve_checkpoint", [__file__, "--fetch", "--output", directory])
         info = json.loads((directory / "snapshot.json").read_text())
         snapshot = info["path"]
         row["cache"] = info["source"]
@@ -418,7 +418,9 @@ def main():
     source.add_argument("--fetch", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.fetch:
-        download(json.loads((args.output / "case.json").read_text()), args.output)
+        resolve_checkpoint(
+            json.loads((args.output / "case.json").read_text()), args.output
+        )
         return 0
     if args.model_list_file:
         cases = json.loads(args.model_list_file.read_text())

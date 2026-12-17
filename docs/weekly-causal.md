@@ -38,7 +38,7 @@ serving environment uses the HF adapters pin in `pyproject.toml`, independently
 of the scanner. When updating either pin, check that the scanner's external
 execution flags and config checks still match the serving runtime.
 
-The Spyre jobs reuse HF adapters' shared Hub cache at
+The `resolve_checkpoint` stage checks HF adapters' shared Hub cache at
 `/storage-1/hf-adapters/.cache/huggingface/hub`. The batch summary and
 `snapshot.json` show how each pinned revision was resolved:
 

@@ -107,7 +107,7 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     batch = [correct, wrong]
 
     def stage(command, log, deadline, env):
-        if log.stem == "download":
+        if log.stem == "resolve_checkpoint":
             scan.write_json(
                 log.parent / "snapshot.json",
                 {"path": str(tmp_path), "source": "shared_hit"},
@@ -191,7 +191,7 @@ def test_unscorable_output_vs_device_loss_on_last_model(
     tmp_path, monkeypatch, stage, status, exit_code
 ):
     def run(command, log, deadline, env):
-        if log.stem == "download":
+        if log.stem == "resolve_checkpoint":
             scan.write_json(
                 log.parent / "snapshot.json", {"path": "snapshot", "source": "local"}
             )
@@ -218,7 +218,7 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
     def stage(command, log, deadline, env):
         directory = log.parent
         checkpoint = json.loads((directory / "case.json").read_text())["model"]
-        if log.stem == "download":
+        if log.stem == "resolve_checkpoint":
             scan.write_json(
                 directory / "snapshot.json", {"path": "snapshot", "source": "local"}
             )
