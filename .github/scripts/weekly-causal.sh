@@ -35,7 +35,10 @@ revision=$(git -c safe.directory="$baked" -C "$baked" rev-parse --verify HEAD)
 
 uv lock --check --python 3.12
 # The compatibility patches edit installed files; avoid hard links to uv's cache.
-uv sync --locked --python 3.12 --extra hf-adapters --no-install-package torch-spyre --link-mode copy
+# Text-only serving does not use video. The torchcodec wheel loads an image
+# library absent on PF runners at import; SGLang supports it being uninstalled.
+uv sync --locked --python 3.12 --extra hf-adapters --link-mode copy \
+    --no-install-package torch-spyre --no-install-package torchcodec
 # The baked source belongs to the image builder. Let uv fetch this SHA into
 # runner-owned storage so the build never has to modify that checkout.
 echo 'torch==2.14.1+cpu' > "$RUNNER_TEMP/build-constraints.txt"
