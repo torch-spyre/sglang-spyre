@@ -1,0 +1,59 @@
+name: Weekly causal serving
+
+on:
+  schedule:
+    - cron: "17 2 * * 2"
+  workflow_dispatch:
+    inputs:
+      family:
+        description: Checkpoints to exercise
+        type: choice
+        default: all
+        options: [all, qwen3, granite, opt]
+  # Exercise changes to the scan itself before they reach the weekly schedule.
+  pull_request:
+    paths:
+      - .github/workflows/weekly-causal.yaml
+      - .github/scripts/weekly-causal.sh
+      - tests/weekly_causal*
+      - tests/run_hf_adapters_generation_e2e_spyre.py
+      - tests/test_weekly_causal.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-causal-serving
+  cancel-in-progress: false
+
+jobs:
+  coverage:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
+    timeout-minutes: 90
+    env:
+      CI: ""
+      FAMILY: ${{ inputs.family || 'all' }}
+      RESULTS: ${{ github.workspace }}/weekly-results
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare SGLang on the HF adapters runner
+        id: setup
+        timeout-minutes: 23
+        run: bash .github/scripts/weekly-causal.sh setup
+      - name: Exercise serving and compare with stock HF
+        timeout-minutes: 63
+        run: bash .github/scripts/weekly-causal.sh run
+      - name: Report bootstrap failure
+        if: failure() && steps.setup.outcome == 'failure'
+        run: echo 'Spyre runner or SGLang setup failed. No models were evaluated.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish coverage and diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: causal-serving-${{ github.run_id }}-${{ github.run_attempt }}
+          path: weekly-results/
+          if-no-files-found: error
+          retention-days: 35

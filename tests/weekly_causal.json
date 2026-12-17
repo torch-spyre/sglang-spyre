@@ -1,0 +1,17 @@
+[
+  {
+    "family": "qwen3",
+    "model": "Qwen/Qwen3-0.6B",
+    "revision": "c1899de289a04d12100db370d81485cdf75e47ca"
+  },
+  {
+    "family": "granite",
+    "model": "ibm-granite/granite-3.3-2b-instruct",
+    "revision": "707f574c62054322f6b5b04b6d075f0a8f05e0f0"
+  },
+  {
+    "family": "opt",
+    "model": "facebook/opt-125m",
+    "revision": "27dcfa74d334bc871f3234de431e71c6eeba5dd6"
+  }
+]
