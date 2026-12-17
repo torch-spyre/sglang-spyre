@@ -62,8 +62,6 @@ def resolve(row, api):
     from utils.hf_model_catalog import has_loadable_weights, retry_hub_call
 
     model = row["model_id"]
-    if row["is_moe"]:
-        return None, "moe"
     if not row.get("config_class"):
         return None, "unresolved_config"
     try:

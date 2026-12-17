@@ -241,7 +241,7 @@ def test_report_reconciles_partial_batches_and_skips(tmp_path):
     plan = tmp_path / "causal-catalog"
     plan.mkdir()
     cases = [{"model": f"org/model-{n}", "revision": str(n) * 40} for n in range(4)]
-    skipped = {"model": "org/moe", "status": "skip", "stage": "moe"}
+    skipped = {"model": "org/vision", "status": "skip", "stage": "multimodal"}
     scan.write_json(
         plan / "catalog.json",
         {
@@ -266,7 +266,7 @@ def test_report_reconciles_partial_batches_and_skips(tmp_path):
     )
     report = collect(tmp_path)
     assert report["counts"] == {"pass": 1, "fail": 1, "skip": 1, "unattempted": 2}
-    assert report["stages"] == {"moe": 1, "missing_result": 2, "mismatch": 1}
+    assert report["stages"] == {"multimodal": 1, "missing_result": 2, "mismatch": 1}
     assert report["rows"][-1]["batch"] == "lost"
     assert report_main(tmp_path) == 1
 

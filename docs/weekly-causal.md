@@ -22,9 +22,10 @@ secret raises Hub rate limits during discovery. No ClickHouse setup is needed.
 
 Discovery checks metadata and configs before scheduling hardware. It records
 skips for known sizes of 7B parameters or more (HF weekly's multi-card tiers),
-architecture exclusions, MoE, gated or missing weights, and unsupported
-configs or adapters. The planner reports checkpoints with a `vision_config`
-as `multimodal` and other encoder-decoder checkpoints as `encoder_decoder`.
+architecture exclusions, gated or missing weights, and unsupported configs
+or adapters. The planner applies the same adapter checks to MoE and dense
+models. It reports checkpoints with a `vision_config` as `multimodal` and
+other encoder-decoder checkpoints as `encoder_decoder`.
 Unknown sizes follow HF weekly's single-card routing.
 Each eligible public checkpoint is pinned to a Hub commit. An entirely skipped
 catalog produces a report without launching any Spyre jobs.
