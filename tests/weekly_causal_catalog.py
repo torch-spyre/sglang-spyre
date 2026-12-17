@@ -1,0 +1,230 @@
+"""Plan the single-card SGLang matrix using HF adapters' weekly catalog."""
+
+import argparse
+import csv
+import json
+import os
+import re
+from collections import Counter
+from datetime import UTC, datetime
+from pathlib import Path
+
+from run_hf_adapters_generation_e2e_spyre import CONTEXT_LENGTH
+from weekly_causal import MANIFEST, write_json
+
+# HF weekly routes >=7B to multi-card tiers. Adapter serving requires TP=1.
+X1_LIMIT = 7_000_000_000
+
+
+def unsupported_reason(config, adapter):
+    """Config-only gates from prepare_adapter_execution, before loading weights."""
+    if (
+        getattr(adapter, "_is_encoder_only", False)
+        or not getattr(config, "is_causal", True)
+        or getattr(config, "use_bidirectional_attention", False)
+    ):
+        return "not_causal"
+    if not getattr(adapter, "_supports_external_execution", False):
+        return "no_external_execution"
+    if getattr(config, "attn_logit_softcapping", None) is not None:
+        return "attention_softcapping"
+    rope = getattr(config, "rope_parameters", None) or {}
+    layers = (
+        rope.values() if all(isinstance(v, dict) for v in rope.values()) else [rope]
+    )
+    for layer in layers:
+        kind = layer.get("rope_type", "default")
+        if kind == "longrope":
+            limit = getattr(config, "original_max_position_embeddings", None)
+            if limit is None or CONTEXT_LENGTH > limit:
+                return "unsupported_rope"
+        elif kind != "default":
+            return "unsupported_rope"
+    window = getattr(config, "sliding_window", None)
+    allowed = {"attention", "full_attention"}
+    if getattr(adapter, "_supports_external_sliding_attention", False) or (
+        window and window >= CONTEXT_LENGTH
+    ):
+        allowed.add("sliding_attention")
+    elif window and window > 0:
+        return "unsupported_window"
+    if set(getattr(config, "layer_types", None) or []) - allowed:
+        return "unsupported_attention"
+    return None
+
+
+def resolve(row, api):
+    """Resolve one Hub commit on CPU. Never download weights during planning."""
+    from hf_adapters._adapter_registry import resolve_adapter_for_config
+    from hf_adapters.hf_common import SpyreNoAdapterError
+    from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+    from transformers import AutoConfig
+    from utils.hf_model_catalog import has_loadable_weights, retry_hub_call
+
+    model = row["model_id"]
+    if row["is_moe"]:
+        return None, "moe"
+    if not row.get("config_class"):
+        return None, "unresolved_config"
+    try:
+        info = retry_hub_call(
+            lambda: api.model_info(model, expand=["sha", "gated", "siblings"]),
+            description=f"revision[{model}]",
+        )
+        if info.gated:
+            return None, "gated"
+        if not has_loadable_weights(info):
+            return None, "missing_weights"
+        if not re.fullmatch("[0-9a-f]{40}", info.sha or ""):
+            raise ValueError(f"Missing Hub commit for {model}")
+        try:
+            config = retry_hub_call(
+                lambda: AutoConfig.from_pretrained(
+                    model, revision=info.sha, trust_remote_code=False, token=api.token
+                ),
+                description=f"config[{model}]",
+            )
+        except (ValueError, KeyError, TypeError):
+            return None, "unsupported_config"
+        except OSError as exc:
+            # Hub outages exhaust retry_hub_call as HubRetryExhaustedError.
+            # Keep local filesystem errors fatal, unlike a bad config.json.
+            if exc.errno is not None:
+                raise
+            return None, "unresolved_config"
+    except GatedRepoError:
+        return None, "gated"
+    except RepositoryNotFoundError:
+        return None, "unavailable"
+
+    if getattr(config, "quantization_config", None):
+        return None, "quantized"
+    if config.is_encoder_decoder or getattr(config, "vision_config", None) is not None:
+        return None, "not_dense_text"
+    try:
+        adapter = resolve_adapter_for_config(config, checkpoint=model)
+    except SpyreNoAdapterError:
+        return None, "no_adapter"
+    if reason := unsupported_reason(config, adapter):
+        return None, reason
+    return {
+        "model": model,
+        "family": config.model_type,
+        "revision": info.sha,
+        "adapter": adapter.__name__,
+        "parameters": row["parameters"],
+        "curated": row["curated"],
+        "downloads": row.get("downloads"),
+    }, None
+
+
+def discover(output, snapshot, downloads, trending):
+    from huggingface_hub import HfApi
+    from tests.spyre.weekly_generation.model_prefilter import fetch_and_filter
+    from tests.spyre.weekly_generation.model_type import ModelType
+    from tests.spyre.weekly_generation.sink.csv_sink import CsvResultSink
+
+    skips = output / "prefilter.csv"
+    with CsvResultSink(path=skips) as sink:
+        rows = fetch_and_filter(
+            model_type=ModelType.GENERATIVE,
+            snapshot_date=snapshot,
+            top_k_downloads=downloads,
+            top_k_trending=trending,
+            sink=sink,
+            max_params=X1_LIMIT - 1,
+        )
+    with skips.open(newline="") as stream:
+        skipped = [
+            {
+                "model": row["model_name"],
+                "family": row["family"],
+                "status": "skip",
+                "stage": row["failure_category"],
+            }
+            for row in csv.DictReader(stream)
+        ]
+    api = HfApi(token=os.environ.get("HF_TOKEN") or False)
+    cases = []
+    for row in rows:
+        case, reason = resolve(row, api)
+        if reason:
+            skipped.append(
+                {
+                    "model": row["model_id"],
+                    "family": row.get("model_type"),
+                    "status": "skip",
+                    "stage": reason,
+                }
+            )
+        else:
+            cases.append(case)
+    return cases, skipped
+
+
+def plan(output, selection, downloads, trending):
+    from tests.spyre.weekly_generation.weekly_test import (
+        GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS,
+        _chunk_into_batches,
+    )
+
+    snapshot = datetime.now(UTC).date()
+    output.mkdir(parents=True, exist_ok=True)
+    if selection == "weekly":
+        cases, skipped = discover(output, snapshot, downloads, trending)
+    else:
+        cases = [
+            case
+            for case in json.loads(MANIFEST.read_text())
+            if selection in ("all", case["family"])
+        ]
+        skipped = []
+
+    # One HF generative batch per matrix job. SGLang owns a separate process
+    # group per checkpoint so an engine crash cannot poison its neighbours.
+    batches = _chunk_into_batches(cases, GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS)
+    if len(batches) > 256:
+        raise ValueError("More than 256 matrix jobs; lower the ranking limits")
+    names = []
+    for i, batch in enumerate(batches):
+        name = f"generative-x1-shard-{i:03d}"
+        write_json(output / f"{name}.json", batch)
+        names.append(name)
+    write_json(
+        output / "catalog.json",
+        {
+            "snapshot_date": snapshot.isoformat(),
+            "selection": selection,
+            "scanner_revision": os.getenv("HF_SCANNER_REVISION"),
+            "top_k_downloads": downloads,
+            "top_k_trending": trending,
+            "batches": names,
+            "cases": cases,
+            "skipped": skipped,
+        },
+    )
+    print(
+        f"{len(cases)} eligible in {len(names)} batches, {len(skipped)} skipped",
+        Counter(row["stage"] for row in skipped),
+    )
+    if not cases and not skipped:
+        raise ValueError("Empty HF catalog")
+    if path := os.environ.get("GITHUB_OUTPUT"):
+        with open(path, "a") as stream:
+            print(f"matrix={json.dumps(names)}", file=stream)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--selection", default="weekly")
+    parser.add_argument("--top-k-downloads", type=int, default=1000)
+    parser.add_argument("--top-k-trending", type=int, default=1000)
+    args = parser.parse_args()
+    if min(args.top_k_downloads, args.top_k_trending) < 0:
+        parser.error("Rank limits must be nonnegative")
+    plan(args.output, args.selection, args.top_k_downloads, args.top_k_trending)
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,8 @@ import time
 import warnings
 from pathlib import Path
 
+CONTEXT_LENGTH = 256
+
 
 def configure_process():
     for key, value in {
@@ -100,7 +102,7 @@ def main():
         "attention_backend": "spyre_paged",
         "dtype": "float16",
         "page_size": 128,
-        "context_length": 256,
+        "context_length": CONTEXT_LENGTH,
         "chunked_prefill_size": 128,
         "max_total_tokens": 1536,
         "max_running_requests": args.max_running_requests,

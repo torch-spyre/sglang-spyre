@@ -15,7 +15,7 @@ cd "$GITHUB_WORKSPACE"
 mkdir -p "$RESULTS"
 
 if [[ "$1" == run ]]; then
-    exec .venv/bin/python tests/weekly_causal.py --family "$FAMILY" --output "$RESULTS"
+    exec .venv/bin/python tests/weekly_causal.py --model-list-file "$MODEL_LIST_FILE" --output "$RESULTS"
 fi
 
 # Follow the image's exact source/RPM pair, not a moving branch. The

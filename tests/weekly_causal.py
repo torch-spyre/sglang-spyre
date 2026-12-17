@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -34,9 +35,13 @@ def download(case, directory):
             allow_patterns=[
                 "*.json",
                 "merges.txt",
+                "*.model",
+                "*.tiktoken",
+                "vocab.txt",
                 "*.safetensors",
                 "pytorch_model*.bin",
             ],
+            ignore_patterns=["*/*"],
         )
     )
     if snapshot.name != case["revision"]:
@@ -46,9 +51,13 @@ def download(case, directory):
         != case["family"]
     ):
         raise ValueError("Checkpoint family does not match manifest")
-    index = snapshot / "model.safetensors.index.json"
-    if index.exists():
-        weights = set(json.loads(index.read_text())["weight_map"].values())
+    indices = list(snapshot.glob("*.index.json"))
+    if indices:
+        weights = {
+            name
+            for index in indices
+            for name in json.loads(index.read_text()).get("weight_map", {}).values()
+        }
     else:
         weights = {p.name for p in snapshot.glob("*.safetensors")} | {
             p.name for p in snapshot.glob("pytorch_model*.bin")
@@ -96,7 +105,10 @@ def run_stage(command, log, deadline, env):
         try:
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
         finally:
-            cleanup(process)
+            try:
+                cleanup(process)
+            except OSError as exc:
+                raise DeviceUnavailable("Cannot verify worker group cleanup") from exc
     if code:
         tail = log.read_text(errors="replace")[-12000:]
         if any(
@@ -134,7 +146,7 @@ def score(comparisons):
     }
 
 
-def evaluate(row, directory, timeout):
+def evaluate(row, directory, timeout, cache=None):
     started = time.monotonic()
     deadline = started + timeout
     report = directory / "serving.json"
@@ -147,6 +159,8 @@ def evaluate(row, directory, timeout):
         "WORLD_SIZE": "1",
         "LOCAL_WORLD_SIZE": "1",
     }
+    if cache:
+        env["HF_HUB_CACHE"] = cache
 
     def run(stage, command):
         row.update(stage=stage, log=f"{directory.name}/{stage}.log")
@@ -154,10 +168,7 @@ def evaluate(row, directory, timeout):
         run_stage(command, directory / f"{stage}.log", deadline, env)
 
     try:
-        run(
-            "download",
-            [__file__, "--fetch", "--family", row["family"], "--output", directory],
-        )
+        run("download", [__file__, "--fetch", "--output", directory])
         snapshot = (directory / "snapshot.txt").read_text()
         env["HF_HUB_OFFLINE"] = "1"
         run(
@@ -249,10 +260,17 @@ def sweep(cases, output, timeout):
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "manifest.json", cases)
     write_json(output / "summary.json", rows)
-    for row in rows:
-        directory = output / row["family"]
+    for index, row in enumerate(rows):
+        # A batch can contain several repositories of the same family.
+        directory = output / f"case-{index:03d}"
         directory.mkdir()
-        evaluate(row, directory, timeout)
+        write_json(directory / "case.json", row)
+        if os.getenv("GITHUB_ACTIONS"):
+            # Don't retain ten checkpoints worth of weights on a shared node.
+            with tempfile.TemporaryDirectory(dir=os.getenv("RUNNER_TEMP")) as cache:
+                evaluate(row, directory, timeout, cache)
+        else:
+            evaluate(row, directory, timeout)
         write_json(output / "summary.json", rows)
         if row["stage"] == "infrastructure":
             break
@@ -267,19 +285,26 @@ def sweep(cases, output, timeout):
 def main():
     cases = json.loads(MANIFEST.read_text())
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--family", choices=["all", *(c["family"] for c in cases)], default="all"
+    )
+    source.add_argument(
+        "--model-list-file",
+        type=Path,
+        help="Single batch from weekly_causal_catalog.py",
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=1200, help="Seconds per model")
-    parser.add_argument("--fetch", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--fetch", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.family != "all":
-        cases = [case for case in cases if case["family"] == args.family]
     if args.fetch:
-        (case,) = cases
-        download(case, args.output)
+        download(json.loads((args.output / "case.json").read_text()), args.output)
         return 0
+    if args.model_list_file:
+        cases = json.loads(args.model_list_file.read_text())
+    elif args.family != "all":
+        cases = [case for case in cases if case["family"] == args.family]
     return sweep(cases, args.output.resolve(), args.timeout)
 
 
