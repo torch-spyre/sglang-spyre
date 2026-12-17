@@ -88,6 +88,7 @@ def collect(root):
         "snapshot_date": catalog["snapshot_date"],
         "scanner_revision": catalog["scanner_revision"],
         "counts": counts,
+        "cache": Counter(row["cache"] for row in rows if "cache" in row),
         "stages": stages,
         "rows": rows,
     }
@@ -107,6 +108,12 @@ def main(root):
             f"{counts['unattempted']} unattempted"
         ),
     ]
+    if report["cache"]:
+        lines += [
+            "",
+            "Checkpoint cache: "
+            + " · ".join(f"{n} {source}" for source, n in report["cache"].items()),
+        ]
     if report["stages"]:
         lines += ["", "| Reason (can overlap) | Checkpoints |", "|---|---:|"]
         lines.extend(f"| {k} | {n} |" for k, n in report["stages"].most_common())

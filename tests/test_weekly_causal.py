@@ -14,6 +14,61 @@ from weekly_causal_report import collect
 from weekly_causal_report import main as report_main
 
 
+def test_reuse_only_complete_pinned_snapshots(tmp_path, monkeypatch):
+    hub = pytest.importorskip("huggingface_hub")
+    case = {"model": "org/model", "family": "opt", "revision": "a" * 40}
+    shared = tmp_path / "hub"
+    snapshot = shared / "models--org--model" / "snapshots" / case["revision"]
+    snapshot.mkdir(parents=True)
+    monkeypatch.setenv("HF_ADAPTERS_HUB_CACHE", str(shared))
+    scan.write_json(snapshot / "config.json", {"model_type": "opt"})
+    scan.write_json(
+        snapshot / "model.safetensors.index.json",
+        {"weight_map": {"a": "part1.safetensors", "b": "part2.safetensors"}},
+    )
+    (snapshot / "part1.safetensors").touch()
+    (snapshot / "tokenizer.json").touch()
+    offline_lookup = hub.snapshot_download
+    downloads = []
+
+    def fetch(model, *, revision, cache_dir, local_files_only, **kwargs):
+        if local_files_only:
+            return offline_lookup(
+                model,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=True,
+                **kwargs,
+            )
+        downloads.append((model, revision, cache_dir))
+        (snapshot / "part2.safetensors").touch()
+        return str(snapshot)
+
+    monkeypatch.setattr(hub, "snapshot_download", fetch)
+    assert scan.resolve_snapshot(case) == (snapshot, "shared_fill")
+    assert scan.resolve_snapshot(case) == (snapshot, "shared_hit")
+    assert downloads == [(case["model"], case["revision"], str(shared))]
+    # A different revision must never silently reuse the first snapshot.
+    with pytest.raises(ValueError, match="Unexpected snapshot"):
+        scan.resolve_snapshot(case | {"revision": "b" * 40})
+
+
+def test_read_only_cache_miss_uses_temporary_storage(tmp_path, monkeypatch):
+    import errno
+
+    monkeypatch.setenv("HF_ADAPTERS_HUB_CACHE", str(tmp_path))
+
+    def fetch(case, *, cache_dir=None, local_only=False):
+        if local_only:
+            raise FileNotFoundError
+        if cache_dir:
+            raise OSError(errno.EROFS, "read-only mount")
+        return "fallback"
+
+    monkeypatch.setattr(scan, "snapshot_for", fetch)
+    assert scan.resolve_snapshot({}) == ("fallback", "temporary")
+
+
 def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     tmp_path, monkeypatch
 ):
@@ -53,7 +108,10 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
 
     def stage(command, log, deadline, env):
         if log.stem == "download":
-            (log.parent / "snapshot.txt").write_text(str(tmp_path))
+            scan.write_json(
+                log.parent / "snapshot.json",
+                {"path": str(tmp_path), "source": "shared_hit"},
+            )
         elif log.stem == "startup":
             assert "--report-only" in command
             scan.write_json(
@@ -101,6 +159,7 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     assert report_main(tmp_path) == 0
     report = json.loads((tmp_path / "summary.json").read_text())
     assert report["counts"] == {"fail": 1}
+    assert report["cache"] == {"shared_hit": 1}
     assert report["stages"] == {"consistency": 1, "mismatch": 1}
     scores = report["rows"][0]["scores"]
     assert scores["batched"]["matched"] == 31
@@ -133,7 +192,9 @@ def test_unscorable_output_vs_device_loss_on_last_model(
 ):
     def run(command, log, deadline, env):
         if log.stem == "download":
-            (log.parent / "snapshot.txt").write_text("snapshot")
+            scan.write_json(
+                log.parent / "snapshot.json", {"path": "snapshot", "source": "local"}
+            )
             return
         assert log.stem == "startup"
         if stage == "infrastructure":
@@ -158,7 +219,9 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
         directory = log.parent
         checkpoint = json.loads((directory / "case.json").read_text())["model"]
         if log.stem == "download":
-            (directory / "snapshot.txt").write_text("snapshot")
+            scan.write_json(
+                directory / "snapshot.json", {"path": "snapshot", "source": "local"}
+            )
         elif log.stem == "startup":
             if checkpoint == "lost":
                 raise scan.DeviceUnavailable("card lost")

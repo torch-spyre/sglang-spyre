@@ -38,6 +38,18 @@ serving environment uses the HF adapters pin in `pyproject.toml`, independently
 of the scanner. When updating either pin, check that the scanner's external
 execution flags and config checks still match the serving runtime.
 
+The Spyre jobs reuse HF adapters' shared Hub cache at
+`/storage-1/hf-adapters/.cache/huggingface/hub`. The batch summary and
+`snapshot.json` show how each pinned revision was resolved:
+
+- `shared_hit`: the exact snapshot was available offline.
+- `shared_fill`: the Hub filled a missing or incomplete snapshot in the shared cache.
+- `temporary`: the shared directory was unavailable or could not accept a
+  download. The runner removes the temporary copy after this checkpoint.
+
+Both serving and CPU scoring use the same snapshot offline. Local invocations
+use the normal Hub cache unless `HF_ADAPTERS_HUB_CACHE` is set.
+
 ## How to read a run
 
 Each checkpoint gets a fresh SGLang engine and 20 minutes including download.

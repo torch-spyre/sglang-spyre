@@ -1,6 +1,7 @@
 """Serial, single-PF SGLang serving coverage. The supervisor never imports Torch."""
 
 import argparse
+import errno
 import json
 import os
 import signal
@@ -27,13 +28,20 @@ def write_json(path, data):
     temporary.replace(path)
 
 
-def download(case, directory):
+def snapshot_for(case, *, cache_dir=None, local_only=False):
     from huggingface_hub import snapshot_download
 
+    # HF adapters prewarms safetensors but excludes .bin files. Don't require
+    # both formats on a hit; validate the actual weights below.
+    ignore = ["*/*"]
+    if local_only:
+        ignore.append("pytorch_model*.bin*")
     snapshot = Path(
         snapshot_download(
             case["model"],
             revision=case["revision"],
+            cache_dir=cache_dir,
+            local_files_only=local_only,
             allow_patterns=[
                 "*.json",
                 "merges.txt",
@@ -43,7 +51,7 @@ def download(case, directory):
                 "*.safetensors",
                 "pytorch_model*.bin",
             ],
-            ignore_patterns=["*/*"],
+            ignore_patterns=ignore,
         )
     )
     if snapshot.name != case["revision"]:
@@ -53,20 +61,60 @@ def download(case, directory):
         != case["family"]
     ):
         raise ValueError("Checkpoint family does not match manifest")
-    indices = list(snapshot.glob("*.index.json"))
-    if indices:
-        weights = {
-            name
-            for index in indices
-            for name in json.loads(index.read_text()).get("weight_map", {}).values()
-        }
+    for filename in ("model.safetensors", "pytorch_model.bin"):
+        if (snapshot / filename).is_file():
+            break
+        index = snapshot / f"{filename}.index.json"
+        if index.is_file():
+            shards = set(json.loads(index.read_text())["weight_map"].values())
+            if shards and all((snapshot / name).is_file() for name in shards):
+                break
+            raise FileNotFoundError(f"Incomplete checkpoint shards for {index.name}")
     else:
-        weights = {p.name for p in snapshot.glob("*.safetensors")} | {
-            p.name for p in snapshot.glob("pytorch_model*.bin")
-        }
-    if not weights or not all((snapshot / name).is_file() for name in weights):
         raise FileNotFoundError("Incomplete checkpoint weights")
-    (directory / "snapshot.txt").write_text(str(snapshot))
+    # Older snapshots can lack the Hub's file listing and contain only a
+    # config and weights. Check for tokenizer data, not just tokenizer_config.
+    tokenizer = any(
+        path.is_file()
+        for pattern in ("tokenizer.json", "*.model", "vocab.txt", "*.tiktoken")
+        for path in snapshot.glob(pattern)
+    )
+    if not tokenizer and not all(
+        (snapshot / name).is_file() for name in ("vocab.json", "merges.txt")
+    ):
+        raise FileNotFoundError("Incomplete checkpoint tokenizer")
+    return snapshot
+
+
+def resolve_snapshot(case):
+    shared = os.getenv("HF_ADAPTERS_HUB_CACHE")
+    if not shared:
+        return snapshot_for(case), "local"
+    if Path(shared).is_dir():
+        try:
+            try:
+                return snapshot_for(
+                    case, cache_dir=shared, local_only=True
+                ), "shared_hit"
+            except FileNotFoundError:
+                # Missing or partial revision: the Hub fills only missing files.
+                return snapshot_for(case, cache_dir=shared), "shared_fill"
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EACCES,
+                errno.EPERM,
+                errno.EROFS,
+                errno.ENOSPC,
+                errno.EDQUOT,
+            ):
+                raise
+            print(f"Cannot use shared cache: {exc}", flush=True)
+    return snapshot_for(case), "temporary"
+
+
+def download(case, directory):
+    snapshot, source = resolve_snapshot(case)
+    write_json(directory / "snapshot.json", {"path": str(snapshot), "source": source})
 
 
 def group_alive(pid):
@@ -215,7 +263,10 @@ def evaluate(row, directory, timeout, cache=None):
 
     try:
         run("download", [__file__, "--fetch", "--output", directory])
-        snapshot = (directory / "snapshot.txt").read_text()
+        info = json.loads((directory / "snapshot.json").read_text())
+        snapshot = info["path"]
+        row["cache"] = info["source"]
+        print(f"{row['model']}: {row['cache']} ({snapshot})", flush=True)
         env["HF_HUB_OFFLINE"] = "1"
         run(
             "startup",
@@ -292,8 +343,8 @@ def summary(rows):
         "",
         " · ".join(f"{count} {key}" for key, count in counts.items()),
         "",
-        "| Model | Serving | CPU FP32 | Batched | Individual | Result | Reason | Seconds |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Model | Cache | Serving | CPU FP32 | Batched | Individual | Result | Reason | Seconds |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         scores = r.get("scores", {})
@@ -305,7 +356,7 @@ def summary(rows):
         )
         reasons = ", ".join(r.get("failures", [])) or r["stage"]
         lines.append(
-            f"| {r['model']} | {r['serving']} | {r['reference']} | {matches} "
+            f"| {r['model']} | {r.get('cache', '—')} | {r['serving']} | {r['reference']} | {matches} "
             f"| {r['status']} | {reasons} | {r.get('elapsed_seconds', '—')} |"
         )
     lines.extend(validation_details(rows))
@@ -334,7 +385,7 @@ def sweep(cases, output, timeout):
         directory.mkdir()
         write_json(directory / "case.json", row)
         if os.getenv("GITHUB_ACTIONS"):
-            # Don't retain ten checkpoints worth of weights on a shared node.
+            # Only used for downloads when the shared cache is unavailable.
             with tempfile.TemporaryDirectory(dir=os.getenv("RUNNER_TEMP")) as cache:
                 evaluate(row, directory, timeout, cache)
         else:

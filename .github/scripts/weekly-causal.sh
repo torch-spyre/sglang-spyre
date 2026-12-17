@@ -7,6 +7,8 @@ source /etc/profile.d/ibm-aiu-setup.sh
 set -u
 
 export HF_HOME="$RUNNER_TEMP/weekly-hf"
+# Share only the Hub model files. The job's other HF state stays local.
+export HF_ADAPTERS_HUB_CACHE=/storage-1/hf-adapters/.cache/huggingface/hub
 export UV_PROJECT_ENVIRONMENT="$GITHUB_WORKSPACE/.venv"
 export OMP_NUM_THREADS=4 TORCHINDUCTOR_COMPILE_THREADS=4 SPYRE_NUM_CPUS=4
 export RANK=0 LOCAL_RANK=0 WORLD_SIZE=1 LOCAL_WORLD_SIZE=1
@@ -31,6 +33,12 @@ revision=$(git -c safe.directory="$baked" -C "$baked" rev-parse --verify HEAD)
     rpm -qa 'ibm-*' | sort
     ls -l /dev/vfio
     df -h .
+    if [[ -d "$HF_ADAPTERS_HUB_CACHE" ]]; then
+        echo "HF adapters Hub cache: $HF_ADAPTERS_HUB_CACHE"
+        df -h "$HF_ADAPTERS_HUB_CACHE"
+    else
+        echo "HF adapters Hub cache unavailable; using temporary storage"
+    fi
 } | tee "$RESULTS/runner.txt"
 
 uv lock --check --python 3.12
