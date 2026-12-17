@@ -39,7 +39,6 @@ uv sync --locked --python 3.12 --extra hf-adapters --no-install-package torch-sp
 # runner-owned storage so the build never has to modify that checkout.
 echo 'torch==2.14.1+cpu' > "$RUNNER_TEMP/build-constraints.txt"
 USE_SPYRE_PROFILER=0 uv pip install --python .venv/bin/python --no-deps \
-    --index https://download.pytorch.org/whl/cpu \
     --build-constraints "$RUNNER_TEMP/build-constraints.txt" \
     "git+https://github.com/torch-spyre/torch-spyre.git@$revision"
 
