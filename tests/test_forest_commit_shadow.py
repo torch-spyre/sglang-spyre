@@ -6,7 +6,9 @@ requests, delta-form forest GDN, oracle lattices so paths run deep and through l
 
 1. token-equal to spec-free per request, with the stash launched by the head hook every round (no late flushes);
 2. the same with ``SPYRE_GDN_TREE_DELTA_SPLIT3=1`` (the 3-graph verify at B16);
-3. refill joins mid-decode (prefill steps and slot clears between a stash and its launch: the ``access`` path).
+3. refill joins mid-decode (prefill steps and slot clears between a stash and its launch: the ``access`` path);
+4. a slot freed while its commit is held (a finished request): dropped from the stash, the stash is not launched,
+   and the launch writes every other slot.
 """
 
 import os
@@ -57,6 +59,9 @@ def test_shadow_b16_lossless(models):
     st, worker = _run(models)
     assert st["late"] == 0, f"the head hook did not launch the stash in some rounds: {st}"
     assert st["hook"] >= st["stashed"] - 1, st  # the last round's stash may land at the run's end (access)
+    # requests finished (their mamba slots freed) while a stash was held: the free dropped them from the stash
+    # instead of launching it, and every live request stayed token-equal (checked in _run)
+    assert st["forgot"] > 0, st
     assert worker.forest_stats["accepted"] > 0 and worker.forest_stats["moves"] > 10
 
 
@@ -68,3 +73,44 @@ def test_shadow_b16_split3_lossless(models):
 def test_shadow_b16_refill_lossless(models):
     st, worker = _run(models, late=6)
     assert worker.forest_stats["reseats"] >= 2
+
+
+def test_free_while_held_drops_only_the_freed_slot(monkeypatch):
+    """forget_slots on a held stash: no launch, the freed slot's resident entries go, and the later launch runs the
+    stashed commit unchanged (same reqs) and writes every live slot but not the freed one."""
+
+    class Store:
+        def __init__(self):
+            self.entries = {}
+
+        def drop(self, slots):
+            for key in [k for k in self.entries if k[1] in set(slots)]:
+                del self.entries[key]
+
+    F._install_entries_guard(Store)
+    calls = []
+
+    def fake_split(dp, reqs, steps):
+        calls.append((dp, list(reqs), list(steps)))
+        return {r: f"{dp}:r{r}s{s}" for r, s in zip(reqs, steps)}
+
+    monkeypatch.setattr(F, "split_commit", fake_split)
+    for k in F.SHADOW_STATS:
+        F.SHADOW_STATS[k] = 0
+    st = Store()
+    st.entries[(0, 7)] = "old7"
+    st.entries[(0, 9)] = "old9"
+    F.shadow_put(st, [(0, "L0", [0, 1, 2], [1, 0, 2], [5, 7, 9]), (1, "L1", [0, 1, 2], [1, 0, 2], [5, 7, 9])])
+    try:
+        F.forget_slots(st, [7])
+        assert F.shadow_pending() and calls == [] and F.SHADOW_STATS["access"] == 0
+        assert F.SHADOW_STATS["forgot"] == 1
+        assert (0, 7) not in st.__dict__["_forest_entries"] and (0, 9) in st.__dict__["_forest_entries"]
+        F.shadow_flush("hook")
+    finally:
+        F._SHADOW.clear()
+        F._SHADOW_DROPPED.clear()
+    assert calls == [("L0", [0, 1, 2], [1, 0, 2]), ("L1", [0, 1, 2], [1, 0, 2])]
+    assert st.entries == {(0, 5): "L0:r0s1", (0, 9): "L0:r2s2", (1, 5): "L1:r0s1", (1, 9): "L1:r2s2"}
+    F.forget_slots(st)  # clear with nothing held: drops everything
+    assert st.entries == {}

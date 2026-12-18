@@ -427,14 +427,22 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             return
         free, clear = allocator.free, allocator.clear
 
+        def forget(slots):
+            ds = self.dev_states
+            if ds is None:
+                return
+            forest = getattr(type(ds), "_spyre_forget_slots", None)
+            if forest is not None:  # DFLASH forest: a free must not launch a held commit shadow (dflash_forest)
+                forest(ds, slots)
+            elif ds.entries:
+                ds.drop({key[1] for key in ds.entries} if slots is None else slots)
+
         def hooked_free(free_index, *args, **kwargs):
-            if self.dev_states is not None and self.dev_states.entries:
-                self.dev_states.drop([int(i) for i in torch.as_tensor(free_index).reshape(-1).tolist()])
+            forget([int(i) for i in torch.as_tensor(free_index).reshape(-1).tolist()])
             return free(free_index, *args, **kwargs)
 
         def hooked_clear(*args, **kwargs):
-            if self.dev_states is not None:
-                self.dev_states.drop({key[1] for key in self.dev_states.entries})
+            forget(None)
             return clear(*args, **kwargs)
 
         hooked_free._spyre_gdn_hooked = True

@@ -487,12 +487,16 @@ def install_gdn_forest() -> None:
 # graphs on the same tensors in the same per-layer order, so the committed states are bit-identical.
 #
 # Safety: every read of a store's ``entries`` (load, to_host, drop, the backend's slot hooks, the next verify) first
-# launches a stash that is still held (``access``), so no GDN state is ever read before its commit.
+# launches a stash that is still held (``access``), so no GDN state is ever read before its commit. Freeing slots
+# (``forget_slots``: the backend's mamba-allocator free/clear hooks) is not a read: it drops the slots' resident
+# entries and marks them dropped in the held stash, whose launch then runs the same graphs on the same inputs and
+# writes every other slot (``forgot`` counts held-stash slots dropped that way).
 
 SHADOW_ENV = "SPYRE_DFLASH_FOREST_COMMIT_SHADOW"
 SHADOW_KEEP_ENV = "SPYRE_DFLASH_FOREST_COMMIT_SHADOW_KEEP"
-SHADOW_STATS = dict(stashed=0, layers=0, hook=0, access=0, late=0)
+SHADOW_STATS = dict(stashed=0, layers=0, hook=0, access=0, late=0, forgot=0)
 _SHADOW: dict = {}  # id(store) -> (store, [(layer_id, DeltaPending, reqs, steps, slots)])
+_SHADOW_DROPPED: dict = {}  # id(store) -> slots freed while its stash was held (their outputs are not written)
 _SHADOW_BUSY = [False]
 
 
@@ -508,6 +512,7 @@ def shadow_put(store, stash) -> None:
     if id(store) in _SHADOW:
         raise RuntimeError("forest commit shadow: a second stash while one is held")
     _SHADOW[id(store)] = (store, stash)
+    _SHADOW_DROPPED[id(store)] = set()
     SHADOW_STATS["stashed"] += 1
     SHADOW_STATS["layers"] += len(stash)
 
@@ -527,14 +532,39 @@ def shadow_flush(reason: str = "hook", store=None) -> None:
     try:
         for k in keys:
             st, stash = _SHADOW.pop(k)
+            dropped = _SHADOW_DROPPED.pop(k, set())
             SHADOW_STATS[reason] = SHADOW_STATS.get(reason, 0) + 1
             raw = st.__dict__["_forest_entries"] if "_forest_entries" in st.__dict__ else st.__dict__["entries"]
             for layer_id, dp, reqs, steps, slots in stash:
-                outs = split_commit(dp, reqs, steps)
+                outs = split_commit(dp, reqs, steps)  # same reqs as stashed: the same graphs, dropped slots or not
                 for slot, r in zip(slots, reqs):
-                    raw[(layer_id, slot)] = outs[r]
+                    if slot not in dropped:
+                        raw[(layer_id, slot)] = outs[r]
     finally:
         _SHADOW_BUSY[0] = False
+
+
+def forget_slots(store, slots=None) -> None:
+    """Free ``slots`` (None: every slot) of ``store`` without launching its held stash: drop their resident entries
+    and mark them dropped in the stash, so its launch writes only the slots that stay live."""
+    held = _SHADOW.get(id(store))
+    busy = _SHADOW_BUSY[0]
+    _SHADOW_BUSY[0] = True  # the entries reads below must not launch the stash
+    try:
+        if slots is None:
+            slots = {key[1] for key in store.entries}
+            if held is not None:
+                slots |= {int(s) for e in held[1] for s in e[4]}
+        slots = {int(s) for s in slots}
+        if held is not None:
+            in_stash = {int(s) for e in held[1] for s in e[4]} & slots
+            new = in_stash - _SHADOW_DROPPED[id(store)]
+            _SHADOW_DROPPED[id(store)] |= in_stash
+            SHADOW_STATS["forgot"] += len(new)
+        if slots and store.entries:
+            store.drop(slots)
+    finally:
+        _SHADOW_BUSY[0] = busy
 
 
 def _install_entries_guard(cls) -> None:
@@ -559,6 +589,7 @@ def _install_entries_guard(cls) -> None:
         self.__dict__["_forest_entries"] = value
 
     cls.entries = property(get, put)
+    cls._spyre_forget_slots = forget_slots
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1262,7 +1293,7 @@ def forest_worker_cls(base):
 
 
 __all__ = [
-    "SHADOW_STATS", "shadow_enabled", "shadow_flush", "shadow_pending",
+    "SHADOW_STATS", "forget_slots", "shadow_enabled", "shadow_flush", "shadow_pending",
     "VerifyArgmax", "agreed_freeze", "commit_choice", "commit_subset", "commit_subset_graph", "pick_rows_graph", "split_commit", "assign_slots", "request_bucket", "check_parent_first", "commit_tokens", "contiguous_slots", "enabled", "forest_worker_cls", "install_gdn_forest", "kv_moves",
     "move_width", "pack_trees", "retrieve_tables", "split_draft", "split_ranges", "tree_accept", "tree_mask",
     "unpack_trees",
