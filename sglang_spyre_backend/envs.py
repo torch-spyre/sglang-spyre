@@ -86,7 +86,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
-    "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),
+    # A value the deterministic compile guard set for the CP-SAT pool (SPYRE_NUM_CPUS_PLANNER_ONLY=1) is not a host
+    # budget: read as unset.
+    "SPYRE_NUM_CPUS": lambda: (
+        0 if os.getenv("SPYRE_NUM_CPUS_PLANNER_ONLY") == "1" else int(os.getenv("SPYRE_NUM_CPUS", "0"))
+    ),
     # When "1" (default), clamp the CPU threading env vars (OMP_NUM_THREADS and
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.

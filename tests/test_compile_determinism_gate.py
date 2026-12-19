@@ -79,3 +79,24 @@ def test_server_defaults_turn_it_on_for_gdn_only(monkeypatch, tmp_path):
     assert _apply(monkeypatch, tmp_path / "dense", {"model_type": "granite"}) is None
     assert _apply(monkeypatch, tmp_path / "optout", {"model_type": "qwen3_5"}, env="0") == "0"
     assert _apply(monkeypatch, tmp_path / "optin", {"model_type": "granite"}, env="1") == "1"
+
+
+def test_planner_worker_count_leaves_the_host_budget(monkeypatch):
+    import os
+
+    from sglang_spyre_backend import envs
+
+    monkeypatch.setenv("SPYRE_COMPILE_DETERMINISTIC", "1")
+    for user in (None, "8"):
+        for k in ("SPYRE_NUM_CPUS", "SPYRE_NUM_CPUS_PLANNER_ONLY"):
+            monkeypatch.setenv(k, "x")  # recorded, so the test's value is undone afterwards
+            monkeypatch.delenv(k)
+        if user:
+            monkeypatch.setenv("SPYRE_NUM_CPUS", user)
+        spyre_compile_guard.set_env_defaults()
+        envs._cache.pop("SPYRE_NUM_CPUS", None)
+        if user is None:  # one CP-SAT worker for torch-spyre, the host split still detects its cores
+            assert os.environ["SPYRE_NUM_CPUS"] == "1" and envs.SPYRE_NUM_CPUS == 0
+        else:  # a user budget is both
+            assert os.environ["SPYRE_NUM_CPUS"] == "8" and envs.SPYRE_NUM_CPUS == 8
+        envs._cache.pop("SPYRE_NUM_CPUS", None)
