@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run in the repository root on the standing image_torch_spyre x1 runner.
+# Run in the repository root on an image_torch_spyre runner.
 set -eo pipefail
 source /etc/bashrc
 source "$HOME/.bashrc"
@@ -12,6 +12,9 @@ export HF_ADAPTERS_HUB_CACHE=/storage-1/hf-adapters/.cache/huggingface/hub
 export UV_PROJECT_ENVIRONMENT="$GITHUB_WORKSPACE/.venv"
 export OMP_NUM_THREADS=4 TORCHINDUCTOR_COMPILE_THREADS=4 SPYRE_NUM_CPUS=4
 export RANK=0 LOCAL_RANK=0 WORLD_SIZE=1 LOCAL_WORLD_SIZE=1
+# Larger runners supply host memory. Serve on the first assigned device only.
+devices=${SPYRE_DEVICES:-0}
+export SPYRE_DEVICES="${devices%%,*}" AIU_WORLD_SIZE=1
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 cd "$GITHUB_WORKSPACE"
 mkdir -p "$RESULTS"

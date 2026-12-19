@@ -1,10 +1,13 @@
-"""Plan the single-card SGLang matrix using HF adapters' weekly catalog."""
+"""Plan SGLang serving batches using HF adapters' weekly runner tiers."""
 
 import argparse
 import csv
 import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,8 +15,7 @@ from pathlib import Path
 from run_hf_adapters_generation_e2e_spyre import CONTEXT_LENGTH
 from weekly_causal import MANIFEST, write_json
 
-# HF weekly routes >=7B to multi-card tiers. Adapter serving requires TP=1.
-X1_LIMIT = 7_000_000_000
+TIERS = ("x1", "x2", "x4")
 
 
 def unsupported_reason(config, adapter):
@@ -118,35 +120,49 @@ def resolve(row, api):
     }, None
 
 
+def weekly_rows(output, snapshot, downloads, trending):
+    """Use the pinned HF generator's size ceiling and host-memory routing."""
+    import hf_adapters
+
+    root = Path(hf_adapters.__file__).resolve().parents[1]
+    # HF's raw shards and matrices are inputs, not the final serving batches.
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        raw = Path(directory)
+        matrix = raw / "matrix"
+        subprocess.run(
+            [
+                sys.executable,
+                root / ".github/scripts/generate_weekly_shards.py",
+                "--model-type",
+                "generative",
+                "--snapshot-date",
+                snapshot.isoformat(),
+                "--top-k-downloads",
+                str(downloads),
+                "--top-k-trending",
+                str(trending),
+                "--output-dir",
+                raw,
+                "--write-to-csv",
+                raw / "prefilter.csv",
+            ],
+            env=os.environ | {"GITHUB_OUTPUT": str(matrix)},
+            check=True,
+        )
+        (raw / "prefilter-generative.csv").rename(output / "prefilter.csv")
+        outputs = dict(line.split("=", 1) for line in matrix.read_text().splitlines())
+        for tier in TIERS:
+            for shard in json.loads(outputs[f"matrix_{tier}"]):
+                for row in json.loads((raw / shard["shard_file"]).read_text()):
+                    yield tier, row
+
+
 def discover(output, snapshot, downloads, trending):
     from huggingface_hub import HfApi
-    from tests.spyre.weekly_generation.model_prefilter import fetch_and_filter
-    from tests.spyre.weekly_generation.model_type import ModelType
-    from tests.spyre.weekly_generation.sink.csv_sink import CsvResultSink
 
-    skips = output / "prefilter.csv"
-    with CsvResultSink(path=skips) as sink:
-        rows = fetch_and_filter(
-            model_type=ModelType.GENERATIVE,
-            snapshot_date=snapshot,
-            top_k_downloads=downloads,
-            top_k_trending=trending,
-            sink=sink,
-            max_params=X1_LIMIT - 1,
-        )
-    with skips.open(newline="") as stream:
-        skipped = [
-            {
-                "model": row["model_name"],
-                "family": row["family"],
-                "status": "skip",
-                "stage": row["failure_category"],
-            }
-            for row in csv.DictReader(stream)
-        ]
     api = HfApi(token=os.environ.get("HF_TOKEN") or False)
-    cases = []
-    for row in rows:
+    cases, skipped = [], []
+    for tier, row in weekly_rows(output, snapshot, downloads, trending):
         case, reason = resolve(row, api)
         if reason:
             skipped.append(
@@ -158,23 +174,37 @@ def discover(output, snapshot, downloads, trending):
                 }
             )
         else:
-            cases.append(case)
+            cases.append(case | {"runner": tier})
+    with (output / "prefilter.csv").open(newline="") as stream:
+        skipped.extend(
+            {
+                "model": row["model_name"],
+                "family": row["family"],
+                "status": "skip",
+                "stage": row["failure_category"],
+            }
+            for row in csv.DictReader(stream)
+        )
     return cases, skipped
 
 
-def plan(output, selection, downloads, trending):
+def serving_batches(cases):
     from tests.spyre.weekly_generation.weekly_test import (
         GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS,
         _chunk_into_batches,
     )
 
+    return _chunk_into_batches(cases, GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS)
+
+
+def plan(output, selection, downloads, trending):
     snapshot = datetime.now(UTC).date()
     output.mkdir(parents=True, exist_ok=True)
     if selection == "weekly":
         cases, skipped = discover(output, snapshot, downloads, trending)
     else:
         cases = [
-            case
+            case | {"runner": "x1"}
             for case in json.loads(MANIFEST.read_text())
             if selection in ("all", case["family"])
         ]
@@ -182,14 +212,18 @@ def plan(output, selection, downloads, trending):
 
     # One HF generative batch per matrix job. SGLang owns a separate process
     # group per checkpoint so an engine crash cannot poison its neighbours.
-    batches = _chunk_into_batches(cases, GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS)
-    if len(batches) > 256:
-        raise ValueError("More than 256 matrix jobs; lower the ranking limits")
-    names = []
-    for i, batch in enumerate(batches):
-        name = f"generative-x1-shard-{i:03d}"
-        write_json(output / f"{name}.json", batch)
-        names.append(name)
+    matrices = {tier: [] for tier in TIERS}
+    for tier, names in matrices.items():
+        group = [case for case in cases if case["runner"] == tier]
+        batches = serving_batches(group)
+        if len(batches) > 256:
+            raise ValueError(f"More than 256 {tier} jobs; lower the ranking limits")
+        for i, batch in enumerate(batches):
+            name = f"generative-{tier}-shard-{i:03d}"
+            write_json(output / f"{name}.json", batch)
+            names.append(name)
+        print(f"{tier}: {len(group)} eligible in {len(names)} serving batches")
+    names = [name for matrix in matrices.values() for name in matrix]
     write_json(
         output / "catalog.json",
         {
@@ -211,7 +245,8 @@ def plan(output, selection, downloads, trending):
         raise ValueError("Empty HF catalog")
     if path := os.environ.get("GITHUB_OUTPUT"):
         with open(path, "a") as stream:
-            print(f"matrix={json.dumps(names)}", file=stream)
+            for tier, matrix in matrices.items():
+                print(f"matrix_{tier}={json.dumps(matrix)}", file=stream)
 
 
 def main():

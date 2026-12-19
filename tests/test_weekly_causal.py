@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import weekly_causal as scan
+import weekly_causal_catalog as catalog
 from run_hf_adapters_generation_e2e_spyre import token_ids
 from weekly_causal_catalog import unsupported_reason
 from weekly_causal_report import collect
@@ -298,6 +299,38 @@ def test_serving_support_depends_on_checkpoint_config():
     assert unsupported_reason(config, adapter) is None
     config.use_bidirectional_attention = True
     assert unsupported_reason(config, adapter) == "not_causal"
+
+
+def test_plan_keeps_runner_tiers_separate_and_reports_missing_tier(
+    tmp_path, monkeypatch
+):
+    cases = [
+        {"model": f"org/{i}", "revision": str(i) * 40, "runner": tier}
+        for i, tier in enumerate(["x4", "x1", "x4"])
+    ]
+    monkeypatch.setattr(catalog, "discover", lambda *args: (cases, []))
+    monkeypatch.setattr(catalog, "serving_batches", lambda rows: [rows] if rows else [])
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    plan = tmp_path / "causal-catalog"
+    catalog.plan(plan, "weekly", 4, 4)
+
+    matrices = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+    assert json.loads(matrices["matrix_x2"]) == []
+    for tier in ("x1", "x4"):
+        (name,) = json.loads(matrices[f"matrix_{tier}"])
+        batch = json.loads((plan / f"{name}.json").read_text())
+        assert batch == [case for case in cases if case["runner"] == tier]
+        if tier == "x1":
+            returned = tmp_path / f"causal-serving-{name}"
+            returned.mkdir()
+            scan.write_json(returned / "summary.json", [batch[0] | {"status": "pass"}])
+
+    report = collect(tmp_path)
+    assert report["counts"] == {"pass": 1, "unattempted": 2}
+    assert {r["runner"] for r in report["rows"] if r["status"] == "unattempted"} == {
+        "x4"
+    }
 
 
 def test_report_reconciles_partial_batches_and_skips(tmp_path):

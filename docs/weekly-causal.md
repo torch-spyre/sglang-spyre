@@ -16,22 +16,30 @@ In Actions, choose **Run workflow** and select:
 The [planner](../tests/weekly_causal_catalog.py) runs on GitHub-hosted Ubuntu.
 Only serving needs access to the HF adapters Spyre runners. The planner checks
 out HF adapters at
-`HF_SCANNER_REVISION` and uses that checkout's lock, weekly `fetch_and_filter`,
+`HF_SCANNER_REVISION` and uses that checkout's lock, weekly shard generator,
 CSV sink and generative batch helper. The optional `HF_TOKEN` repository
 secret raises Hub rate limits during discovery. No ClickHouse setup is needed.
 
-Discovery checks metadata and configs before scheduling hardware. It records
-skips for known sizes of 7B parameters or more (HF weekly's multi-card tiers),
-architecture exclusions, gated or missing weights, and unsupported configs
+HF weekly routes checkpoints by host memory needs. Each serving job uses one
+Spyre device (TP=PP=DP=1), including on runners with more cards.
+
+| Parameters | Runner | Max concurrent jobs |
+| --- | --- | ---: |
+| Unknown or below 7B | `spyre_pf_x1` | 10 |
+| 7B through 12B | `spyre_pf_x2` | 2 |
+| Above 12B through 60B | `spyre_pf_x4` | 1 |
+| Above 60B | Skipped as `model_too_large` | 0 |
+
+Discovery checks metadata and configs before scheduling hardware. It also records
+skips for architecture exclusions, gated or missing weights, and unsupported configs
 or adapters. The planner applies the same adapter checks to MoE and dense
 models. It reports checkpoints with a `vision_config` as `multimodal` and
 other encoder-decoder checkpoints as `encoder_decoder`.
-Unknown sizes follow HF weekly's single-card routing.
 Each eligible public checkpoint is pinned to a Hub commit. An entirely skipped
 catalog produces a report without launching any Spyre jobs.
 
-Each batch of up to ten checkpoints gets one `spyre_pf_x1, image_torch_spyre`
-runner, with up to ten jobs in parallel. [Setup](../.github/scripts/weekly-causal.sh)
+Within each tier, each batch of up to ten checkpoints gets one
+`image_torch_spyre` runner. [Setup](../.github/scripts/weekly-causal.sh)
 installs the locked SGLang stack and HF adapters extra, builds the image's
 torch-spyre revision against its RPMs, and applies the SGLang patches. The
 serving environment uses the HF adapters pin in `pyproject.toml`, independently
@@ -84,7 +92,7 @@ Actions retains these artifacts for 35 days:
 
 - `causal-catalog`: the full plan in `catalog.json`, skip reasons, the weekly
   prefilter CSV and one JSON input per batch.
-- `causal-serving-generative-x1-shard-NNN`: batch results, numbered case
+- `causal-serving-generative-<tier>-shard-NNN` (`x1`, `x2`, or `x4`): batch results, numbered case
   directories with logs and responses, and runner and package versions.
 - `weekly-causal-report`: combined `summary.json` with every catalog entry,
   status counts, overlapping reasons and per-phase `scores` for scored models.
