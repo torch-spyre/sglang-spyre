@@ -11,6 +11,8 @@ import time
 import warnings
 from pathlib import Path
 
+CONTEXT_LENGTH = 256
+
 
 def configure_process():
     for key, value in {
@@ -30,16 +32,49 @@ def configure_process():
     from torch_spyre.ops.fallbacks import FallbackWarning
 
     warnings.simplefilter("error", FallbackWarning)
-    from hf_adapters_compilation import install_worker_probe
 
-    install_worker_probe()
+
+def check_adapter_forward(scheduler, *, start):
+    """Observe only the first request batch, after engine warmup."""
+    from unittest.mock import Mock
+
+    from sglang_spyre_backend.hf_adapters import AdapterBody
+
+    model = scheduler.tp_worker.model_runner.model
+    if start:
+        body = model._adapter_body
+        if not isinstance(body, AdapterBody) or body.device.type != "spyre":
+            raise RuntimeError("Expected a Spyre HF-adapter body")
+        scheduler._original_adapter_body = body
+        model._adapter_body = Mock(wraps=body)
+    else:
+        observed = model._adapter_body
+        model._adapter_body = scheduler._original_adapter_body
+        del scheduler._original_adapter_body
+        observed.assert_called()
 
 
 def token_ids(output):
     probabilities = output["meta_info"]["output_token_logprobs"]
-    assert probabilities, "No generated-token probabilities were returned"
-    assert all(math.isfinite(item[0]) for item in probabilities)
+    if len(probabilities) != 16 or not all(
+        math.isfinite(item[0]) for item in probabilities
+    ):
+        raise ValueError("Expected 16 generated tokens with finite log probabilities")
     return [item[1] for item in probabilities]
+
+
+def serving_sequences(report):
+    """Return every phase in the original prompt order."""
+    phases = {
+        "batched": report["cold"],
+        "repeat": report["repeated"],
+        "order": report["reordered"][::-1],
+        "flush": report["flushed"],
+        "individual": report["individual"],
+    }
+    if any(len(batch) != 2 for batch in phases.values()):
+        raise ValueError("Expected two responses in every serving phase")
+    return {name: [token_ids(o) for o in batch] for name, batch in phases.items()}
 
 
 def main():
@@ -47,11 +82,12 @@ def main():
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-running-requests", type=int, default=2)
-    parser.add_argument("--compile-counts", action="store_true")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Return complete but inconsistent generations for weekly CPU scoring",
+    )
     args = parser.parse_args()
-    from hf_adapters_compilation import snapshot, start_report, summarize
-
-    compilation_path = start_report(args.output) if args.compile_counts else None
     import sglang as sgl
     from transformers import AutoTokenizer
 
@@ -75,21 +111,23 @@ def main():
     # Unequal lengths exercise chunking; the short request crosses a KV page in decode.
     assert [len(p) for p in prompts] == [120, 200]
     started = time.perf_counter()
-    settings = dict(
-        model_path=args.model,
-        model_impl="transformers",
-        json_model_override_args=json.dumps({"spyre_model_preparation": "hf_adapters"}),
-        device="cpu",
-        attention_backend="spyre_paged",
-        dtype="float16",
-        page_size=128,
-        context_length=256,
-        chunked_prefill_size=128,
-        max_total_tokens=1536,
-        max_running_requests=args.max_running_requests,
-        disable_cuda_graph=True,
-        disable_overlap_schedule=True,
-    )
+    settings = {
+        "model_path": args.model,
+        "model_impl": "transformers",
+        "json_model_override_args": json.dumps(
+            {"spyre_model_preparation": "hf_adapters"}
+        ),
+        "device": "cpu",
+        "attention_backend": "spyre_paged",
+        "dtype": "float16",
+        "page_size": 128,
+        "context_length": CONTEXT_LENGTH,
+        "chunked_prefill_size": 128,
+        "max_total_tokens": 1536,
+        "max_running_requests": args.max_running_requests,
+        "disable_cuda_graph": True,
+        "disable_overlap_schedule": True,
+    }
     engine = sgl.Engine(**settings)
     report = {
         "model": args.model,
@@ -102,8 +140,6 @@ def main():
         for name in ("sglang", "torch", "torch-spyre", "transformers")
     }
     try:
-        if compilation_path:
-            snapshot(engine, "startup")
 
         def generate(batch):
             return engine.generate(
@@ -116,60 +152,52 @@ def main():
                 return_logprob=True,
             )
 
+        report["stage"] = "backend"
+        engine.collective_rpc("check_adapter_forward", start=True)
+        report["stage"] = "generation"
         cold = generate(prompts)
-        if compilation_path:
-            snapshot(engine, "cold")
+        report["stage"] = "backend"
+        engine.collective_rpc("check_adapter_forward", start=False)
+        report["spyre_adapter_forward"] = True
+        report["stage"] = "generation"
         repeated = generate(prompts)
-        if compilation_path:
-            snapshot(engine, "repeated")
         reordered = generate(list(reversed(prompts)))
-        if compilation_path:
-            snapshot(engine, "reordered")
         engine.flush_cache()
         flushed = generate(prompts)
-        if compilation_path:
-            snapshot(engine, "flushed")
         individual = []
         for prompt in prompts:
             engine.flush_cache()
             individual.append(generate([prompt])[0])
-        if compilation_path:
-            snapshot(engine, "individual")
-            report["compilation"] = summarize(compilation_path)
-            report["compilation_stable"] = all(
-                row["new_graphs"]
-                == row["new_sdsc_compiles"]
-                == row["new_backend_compiles"]
-                == 0
-                for row in report["compilation"]
-            )
+        report["stage"] = "consistency"
         report.update(
             cold=cold,
             repeated=repeated,
             reordered=reordered,
             flushed=flushed,
             individual=individual,
-            consistency={
-                "repeat": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in repeated],
-                "order": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in reversed(reordered)],
-                "flush": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in flushed],
-                "individual": [token_ids(o) for o in cold]
-                == [token_ids(o) for o in individual],
-            },
             prefix_cache_reused=any(
                 o["meta_info"].get("cached_tokens", 0) >= 128 for o in repeated
             ),
         )
+        try:
+            phases = serving_sequences(report)
+        except ValueError as exc:
+            if not args.report_only:
+                raise
+            # Short or non-finite generations are validation failures but
+            # cannot be used as complete teacher-forced continuations.
+            report.update(stage="invalid_output", passed=False, error=str(exc))
+            return
+        batched = phases.pop("batched")
+        report["consistency"] = {
+            name: outputs == batched for name, outputs in phases.items()
+        }
         report["passed"] = (
             all(report["consistency"].values()) and report["prefix_cache_reused"]
         )
-        report["passed"] = report["passed"] and report.get("compilation_stable", True)
-        assert report["passed"], {
-            key: report[key] for key in ("consistency", "compilation") if key in report
-        }
+        if not report["passed"] and not args.report_only:
+            raise RuntimeError("Serving checks failed; see the JSON report")
+        report["stage"] = "complete"
     finally:
         engine.shutdown()
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +206,11 @@ def main():
 
 if __name__ in ("__main__", "__mp_main__"):
     configure_process()
+
+if __name__ == "__mp_main__":
+    from sglang.srt.managers.scheduler import Scheduler
+
+    Scheduler.check_adapter_forward = check_adapter_forward
 
 if __name__ == "__main__":
     main()

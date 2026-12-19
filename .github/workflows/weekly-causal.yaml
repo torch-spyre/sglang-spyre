@@ -1,0 +1,162 @@
+name: Weekly causal serving
+
+on:
+  schedule:
+    - cron: "17 2 * * 2"
+  workflow_dispatch:
+    inputs:
+      selection:
+        description: Weekly HF scan, all three pinned smoke cases, or a single pinned family
+        type: choice
+        default: weekly
+        options: [weekly, all, qwen3, granite, opt]
+      top_k_downloads:
+        description: Weekly models by downloads (0 disables this ranking)
+        type: string
+        default: "4"
+      top_k_trending:
+        description: Weekly models by trending score (0 disables this ranking)
+        type: string
+        default: "4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-causal-serving
+  cancel-in-progress: false
+
+env:
+  CI: ""
+
+jobs:
+  generate-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      matrix_x1: ${{ steps.plan.outputs.matrix_x1 }}
+      matrix_x2: ${{ steps.plan.outputs.matrix_x2 }}
+      matrix_x4: ${{ steps.plan.outputs.matrix_x4 }}
+    env:
+      HF_SCANNER_REVISION: e65f089a4a418167d35b0d80b68ed224c06304d7
+      HF_CATALOG_MAX_WORKERS: "2"
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: torch-spyre/hf-adapters
+          ref: ${{ env.HF_SCANNER_REVISION }}
+          path: hf-scan
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - name: Install HF weekly discovery dependencies
+        run: uv sync --project hf-scan --python 3.12 --frozen --no-install-project --no-default-groups
+      - name: Discover and batch supported causal checkpoints
+        id: plan
+        env:
+          HF_HOME: ${{ runner.temp }}/catalog-hf
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PYTHONPATH: ${{ github.workspace }}/hf-scan
+          SELECTION: ${{ inputs.selection || 'weekly' }}
+          DOWNLOADS: ${{ inputs.top_k_downloads || '1000' }}
+          TRENDING: ${{ inputs.top_k_trending || '1000' }}
+        run: |
+          hf-scan/.venv/bin/python tests/weekly_causal_catalog.py --output shards \
+            --selection "$SELECTION" --top-k-downloads "$DOWNLOADS" --top-k-trending "$TRENDING"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: causal-catalog
+          path: shards/
+          if-no-files-found: error
+          retention-days: 35
+          overwrite: true
+
+  # Match HF weekly's shared-runner limits. Larger runners provide more host RAM.
+  coverage-x1:
+    needs: generate-matrix
+    if: needs.generate-matrix.outputs.matrix_x1 != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        batch: ${{ fromJSON(needs.generate-matrix.outputs.matrix_x1) }}
+    runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
+    timeout-minutes: 240
+    env: &coverage-env
+      MODEL_LIST_FILE: ${{ github.workspace }}/shards/${{ matrix.batch }}.json
+      RESULTS: ${{ github.workspace }}/weekly-results
+    steps: &coverage-steps
+      - *checkout
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: causal-catalog
+          path: shards
+      - name: Prepare SGLang on the HF adapters runner
+        id: setup
+        timeout-minutes: 23
+        run: bash .github/scripts/weekly-causal.sh setup
+      - name: Exercise serving and compare with stock HF
+        timeout-minutes: 210
+        run: bash .github/scripts/weekly-causal.sh run
+      - name: Report bootstrap failure
+        if: failure() && steps.setup.outcome == 'failure'
+        run: echo 'Spyre runner or SGLang setup failed. No models were evaluated.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish coverage and diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: causal-serving-${{ matrix.batch }}
+          path: weekly-results/
+          if-no-files-found: error
+          retention-days: 35
+          overwrite: true
+
+  coverage-x2:
+    needs: generate-matrix
+    if: needs.generate-matrix.outputs.matrix_x2 != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        batch: ${{ fromJSON(needs.generate-matrix.outputs.matrix_x2) }}
+    runs-on: [x86_64, spyre_pf_x2, linux, image_torch_spyre]
+    timeout-minutes: 240
+    env: *coverage-env
+    steps: *coverage-steps
+
+  coverage-x4:
+    needs: generate-matrix
+    if: needs.generate-matrix.outputs.matrix_x4 != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        batch: ${{ fromJSON(needs.generate-matrix.outputs.matrix_x4) }}
+    runs-on: [x86_64, spyre_pf_x4, linux, image_torch_spyre]
+    timeout-minutes: 240
+    env: *coverage-env
+    steps: *coverage-steps
+
+  report:
+    needs: [generate-matrix, coverage-x1, coverage-x2, coverage-x4]
+    if: ${{ !cancelled() && needs.generate-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: causal-*
+          path: results
+      - name: Account for every checkpoint, including missing batches
+        run: python3 tests/weekly_causal_report.py results
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: weekly-causal-report
+          path: results/summary.json
+          if-no-files-found: error
+          retention-days: 35
+          overwrite: true

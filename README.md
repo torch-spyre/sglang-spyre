@@ -95,7 +95,8 @@ until the RPMs are updated.
 The experimental [HF-adapters backend](docs/hf-adapters.md) extends SGLang's
 Transformers wrappers for text generation and embeddings. The unified guide
 covers model preparation, paged and cache-free attention, pooling, setup and
-usage.
+usage. [Weekly causal coverage](docs/weekly-causal.md) checks serving and
+compares generated tokens with a stock HF CPU reference.
 
 ## What is synchronized
 
