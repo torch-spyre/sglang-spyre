@@ -78,13 +78,14 @@ def get_cpu_count(use_logical_cpus: bool = False) -> tuple[float | None, str]:
     return cpu_count, detection_message
 
 
-def configure_threading(worker_count: int) -> None:
+def configure_threading(worker_count: int, cpu_count: int | None = None) -> None:
     """Clamp the CPU threading env vars to the per-worker CPU budget.
 
     Enabled by default; set SPYRE_UPDATE_THREAD_CONFIG=0 to only warn instead of
     overriding. vLLM already forces OMP_NUM_THREADS=1 for its own multi-worker
     case, so the main win here is the cgroup-aware count in single-worker
     deployments where the base image set the threading vars to the node's core count.
+    ``cpu_count`` (the TP4 NUMA bind's physical cores) replaces the detected count unless SPYRE_NUM_CPUS is set.
     """
     assert worker_count > 0
     env_map = {env: os.environ.get(env) for env in THREADING_ENVS}
@@ -93,7 +94,10 @@ def configure_threading(worker_count: int) -> None:
         " ".join(f"{env}={value}" for env, value in env_map.items()),
     )
 
-    cpu_count, detection_message = get_cpu_count()
+    if cpu_count and envs.SPYRE_NUM_CPUS <= 0:
+        cpu_count, detection_message = float(cpu_count), f"Bound to {cpu_count} physical CPUs of the cards' NUMA node"
+    else:
+        cpu_count, detection_message = get_cpu_count()
     # math.ceil may sum to slightly more than cpu_count across workers.
     cpus_per_worker = math.ceil(cpu_count / worker_count) if cpu_count is not None else None
 

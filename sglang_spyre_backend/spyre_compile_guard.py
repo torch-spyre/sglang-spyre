@@ -8,7 +8,8 @@ offsets, HBM pool 4513280 / 4518912 / 4519424 / 4525568 B) in every process, and
 (delta verify y rel 7.568 vs the node path, 2 of 21 parallel replays; more often under the CPU contention of 4 TP
 ranks compiling at once). PYTHONHASHSEED does not change it.
 
-``SPYRE_COMPILE_DETERMINISTIC=1`` (default): one CP-SAT worker, random_seed 0 (torch-spyre's), and a DETERMINISTIC
+``SPYRE_COMPILE_DETERMINISTIC=1`` (default for models with GDN layers, set by the platform; any model can opt in,
+``=0`` opts out; unset otherwise, i.e. torch-spyre's default planner as vLLM uses it): one CP-SAT worker, random_seed 0 (torch-spyre's), and a DETERMINISTIC
 budget (``max_deterministic_time = SPYRE_CPSAT_DET_TIME``, work units, default 20: the det-60 plan of the
 delta verify v1x16c4 is a wrong one (rel 0.185), the det-20 plan is right) instead of the wall-clock one
 (kept only as a far backstop, ``SPYRE_CPSAT_WALL_BACKSTOP`` s, default 1800): same graph -> same plan in every process.
@@ -24,7 +25,9 @@ state: dict = {}
 
 
 def deterministic() -> bool:
-    return os.environ.get("SPYRE_COMPILE_DETERMINISTIC", "1") == "1"
+    """On only when ``SPYRE_COMPILE_DETERMINISTIC=1``. Unset is torch-spyre's own planner, as vLLM runs it; the
+    platform sets it for models with GDN layers (``platform._gdn_model``), whose delta verify needs the fixed plan."""
+    return os.environ.get("SPYRE_COMPILE_DETERMINISTIC", "0") == "1"
 
 
 def det_time() -> float:
@@ -50,7 +53,11 @@ class cpsat_seed:
 def set_env_defaults() -> None:
     """Before torch_spyre is imported (and inherited by spawned workers)."""
     if deterministic():
-        os.environ.setdefault("SPYRE_NUM_CPUS", "1")
+        # SPYRE_NUM_CPUS=1 sizes torch-spyre's CP-SAT pool to one worker. The host thread split reads the same
+        # variable (threading_config), so mark a value set here as the planner's alone: the ranks keep their cores.
+        if "SPYRE_NUM_CPUS" not in os.environ:
+            os.environ["SPYRE_NUM_CPUS"] = "1"
+            os.environ["SPYRE_NUM_CPUS_PLANNER_ONLY"] = "1"
         os.environ.setdefault("CPSAT_TIME_LIMIT_SECONDS", os.environ.get("SPYRE_CPSAT_WALL_BACKSTOP", "1800"))
 
 

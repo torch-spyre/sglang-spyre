@@ -15,6 +15,7 @@ import time
 
 from sglang_spyre_backend import spyre_compile_guard
 
+os.environ.setdefault("SPYRE_COMPILE_DETERMINISTIC", "1")  # this probe keeps the fixed CP-SAT plans
 spyre_compile_guard.set_env_defaults()
 import torch  # noqa: E402
 import torch_spyre  # noqa: E402,F401
