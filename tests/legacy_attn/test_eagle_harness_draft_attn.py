@@ -25,6 +25,11 @@ import torch  # noqa: E402
 cpu.load_plugins()
 
 
+pytestmark = pytest.mark.skipif(
+    (reason := cpu.harness_unusable_reason()) is not None, reason=reason or ""
+)
+
+
 def _guard_card() -> None:
     ts = sys.modules.get("torch_spyre")
     c = None if ts is None else vars(ts).get("_C")

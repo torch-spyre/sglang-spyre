@@ -14,7 +14,7 @@
 
 """KV store into the head-major paged cache. See ``SpyreAttentionImpl`` (``spyre_attention.py``).
 
-Ported verbatim from ``spyre_inference/v1/attention/ops/reshape_and_cache.py`` at spyre-inference 3e880fc
+Ported verbatim from ``spyre_inference/v1/attention/ops/reshape_and_cache.py`` at spyre-inference 3d196a50
 (only the import paths differ).
 """
 

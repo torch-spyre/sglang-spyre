@@ -162,3 +162,27 @@ def test_gemma4_router_norm_keeps_the_folded_scale():
     torch.testing.assert_close(
         _gemma4_rmsnorm_forward_spyre(scaled, x), scaled.forward_native(x)
     )
+
+
+def test_activation_dtype_norms_match_fp32():
+    """Gemma-4's norms in the activation dtype (spyre-inference #1912) stay close to the fp32 body."""
+    from sglang.srt.layers.layernorm import Gemma4RMSNorm, RMSNorm
+
+    from sglang_spyre_backend.device_ops import _gemma4_rmsnorm_forward_spyre, _rmsnorm_forward_spyre
+
+    torch.manual_seed(0)
+    x = torch.randn(3, 64, dtype=torch.float16)
+    residual = torch.randn(3, 64, dtype=torch.float16)
+    norm = RMSNorm(64, eps=1e-6).half()
+    norm.weight.data.normal_()
+    exp, exp_res = _rmsnorm_forward_spyre(norm, x.clone(), residual.clone())
+    norm.spyre_activation_dtype = True
+    got, got_res = _rmsnorm_forward_spyre(norm, x.clone(), residual.clone())
+    torch.testing.assert_close(got, exp, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(got_res, exp_res)
+
+    g4 = Gemma4RMSNorm(64, eps=1e-6, with_scale=False).half()
+    g4.weight.data.copy_(torch.rand(64) + 0.5)
+    exp = _gemma4_rmsnorm_forward_spyre(g4, x)
+    g4.spyre_activation_dtype = True
+    torch.testing.assert_close(_gemma4_rmsnorm_forward_spyre(g4, x), exp, atol=1e-2, rtol=1e-2)

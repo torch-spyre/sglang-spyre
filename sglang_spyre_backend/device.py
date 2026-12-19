@@ -102,7 +102,10 @@ class SpyreDeviceMixin(DeviceMixin):
         # Real work (not the base no-op): flush the Spyre command queue.
         if hasattr(torch, "spyre"):
             try:
-                torch.spyre.synchronize()
+                from torch_spyre.streams import synchronize
+
+                # torch.spyre.synchronize is the no-op stub SGLang's stream calls get.
+                synchronize()
             except Exception:
                 pass
 

@@ -6,6 +6,7 @@ tensors standing in for Spyre ones; the device gate is a real TP2 run.
 
 import multiprocessing as mp
 import os
+import pickle
 import socket
 from types import SimpleNamespace
 
@@ -49,7 +50,7 @@ def test_comms_env_removes_unset_vars(monkeypatch):
 
 def _args(**kw):
     base = dict(tp_size=2, dp_size=1, pp_size=1, nnodes=1, attn_cp_size=1, ep_size=1,
-                moe_dp_size=1, base_gpu_id=0, gpu_id_step=1, enable_dp_attention=False,
+                moe_dp_size=1, base_gpu_id=0, gpu_id_step=1, attn_dp_size=1,
                 enable_dp_lm_head=False, enable_symm_mem=False, dtype="float16")
     base.update(kw)
     return SimpleNamespace(**base)
@@ -69,7 +70,7 @@ def test_tp_config_accepts_tp_world(monkeypatch):
 
 @pytest.mark.parametrize(
     "bad", [dict(dp_size=2), dict(pp_size=2), dict(dtype="bfloat16"), dict(base_gpu_id=1),
-            dict(enable_dp_attention=True)]
+            dict(attn_dp_size=2)]
 )
 def test_tp_config_rejects(bad):
     from sglang_spyre_backend.platform import SpyreSRTPlatform
@@ -97,7 +98,7 @@ def test_spyre_collectives_on_gloo():
     procs = [ctx.Process(target=_tp_helpers.collective_worker, args=(r, port, q)) for r in range(2)]
     for p in procs:
         p.start()
-    results = dict(q.get(timeout=180) for _ in procs)
+    results = {r: pickle.loads(o) for r, o in (q.get(timeout=180) for _ in procs)}
     for p in procs:
         p.join(60)
     base = torch.arange(6, dtype=torch.float32).reshape(2, 3)

@@ -23,26 +23,7 @@ for k, v in dict(
 import sglang as sgl  # noqa: E402
 
 
-def _allow_spyre_gemma4_backends():
-    """In-process stand-in for sglang_oot_patches/apply.py's model_hook patch, which the shared
-    0.5.23 checkout does not carry yet (only the integrator changes sgl-venv)."""
-    import inspect
-    import re
-
-    from sglang.srt.arg_groups import model_hook, pipeline
-
-    src = inspect.getsource(model_hook.handle_model_specific_adjustments)
-    if '"spyre_paged"' in src:
-        return
-    src2 = re.sub(r'("aiter",\n)(\s*)\)', r'\1            "spyre",\n            "spyre_paged",\n\2)', src, count=1)
-    assert src2 != src, "model_hook anchor moved"
-    exec(compile(src2, model_hook.__file__, "exec"), model_hook.__dict__)
-    pipeline.handle_model_specific_adjustments = model_hook.handle_model_specific_adjustments
-
-
 def main():
-    _allow_spyre_gemma4_backends()
-
     model, ref_dir, out_path, images = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     CTX = int(os.environ.get("E2E_CTX", "4096"))
     MAX_NEW = int(os.environ.get("E2E_MAX_NEW", "48"))

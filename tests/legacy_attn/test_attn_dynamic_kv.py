@@ -51,6 +51,13 @@ from sglang_spyre_backend.ops import tile_loop
 from sglang_spyre_backend.ops.page_attn_head_major_decode import page_attn_head_major_decode_kernel
 from sglang_spyre_backend.ops.page_attn_head_major_prefill import page_attn_head_major_prefill_kernel
 
+
+@pytest.fixture(autouse=True)
+def _no_accelerator(monkeypatch):
+    # Dynamo asks torch.accelerator for the current stream, which would start the single-tenant Spyre runtime.
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
+
 BLOCK = 64
 MAX_LEN = 1024
 MAX_PAGES = MAX_LEN // BLOCK  # 16

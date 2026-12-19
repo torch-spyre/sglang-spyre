@@ -893,8 +893,8 @@ class _ForestDraftRunner:
         self.attn_backend = None
 
     @property
-    def kv_index_translator(self):
-        return self.worker.target_worker.model_runner.kv_index_translator
+    def runner_ids(self):
+        return self.worker.target_worker.model_runner.runner_ids
 
     def forward(self, forward_batch):
         w = self.worker
@@ -1116,7 +1116,8 @@ def forest_worker_cls(base):
         # -- accept, KV compaction, GDN commit ---------------------------------------------------------------
 
         def _accept_block(self, *, candidates, next_token_logits, sampling_info, draft_input, prefix_lens, bs,
-                          target_predict):
+                          target_predict=None, cutoff_verify_lens=None, verify_shard=None):
+            assert cutoff_verify_lens is None and verify_shard is None  # static verify, unsharded logits
             f = self._forest
             n = self.n_nodes
             if target_predict is None:
@@ -1148,7 +1149,7 @@ def forest_worker_cls(base):
             st["requests"] += bs
             st["accepted"] += int(accept.sum())
             dev = self.device
-            return (accept.to(dev), commit_lens.to(dev), bonus.to(dev), out_tokens.to(dev), None)
+            return (accept.to(dev), commit_lens.to(dev), bonus.to(dev), out_tokens.to(dev), None, None)
 
         def _move_kv(self, prefix_lens, paths, bs):
             mr = self.model_runner
@@ -1185,7 +1186,8 @@ def forest_worker_cls(base):
         # -- the drafter's context rows ----------------------------------------------------------------------
 
         def _append_target_hidden_to_draft_kv_by_loc(self, *, target_hidden, cache_loc, positions,
-                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None):
+                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None,
+                                                     swa_cache_loc=None, projected=False):
             if target_hidden is None or target_hidden.numel() == 0:
                 return
             if self._drafter is None:

@@ -22,6 +22,11 @@ import math  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
+
+
+pytestmark = pytest.mark.skipif(
+    (reason := cpu.harness_unusable_reason()) is not None, reason=reason or ""
+)
 import torch  # noqa: E402
 
 cpu.load_plugins()

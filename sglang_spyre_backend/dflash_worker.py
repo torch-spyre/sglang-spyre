@@ -82,21 +82,22 @@ class _Sampler:
 
     def __init__(self, device):
         self.out = torch.empty(0, dtype=torch.int64, device=device)
+        self.max_bs = None  # SGLang 1.0.0: stage at every batch size (staging is a no-op)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         pass
 
 
 class _DraftRunner:
-    """``draft_model_runner`` stand-in: the target's KV index translator, and ``forward`` = one DFlash2 proposal."""
+    """``draft_model_runner`` stand-in: the target's runner ids, and ``forward`` = one DFlash2 proposal."""
 
     def __init__(self, worker):
         self.worker = worker
         self.attn_backend = None
 
     @property
-    def kv_index_translator(self):  # built after the memory pools; read at each draft
-        return self.worker.target_worker.model_runner.kv_index_translator
+    def runner_ids(self):  # built after the memory pools; read at each draft
+        return self.worker.target_worker.model_runner.runner_ids
 
     def forward(self, forward_batch):
         w = self.worker
@@ -274,6 +275,26 @@ def spyre_dflash_worker_cls():
             self._accept_bonus_buffer_slot = 0
             self._commit_lens_bufs, self._bonus_id_bufs, self._out_tokens_bufs, self._new_seq_lens_bufs = [], [], [], []
             self._target_logits_processor = None  # full verify logits; argmax on the host
+            # SGLang 1.0.0 state with its non-CUDA values: no draft KV ring, aux/tail graphs, megakernels or
+            # sharded greedy logits (DFlashWorkerV2.__getattr__ would forward a missing one to the target worker).
+            self._hosts_draft = True
+            self.draft_kv_ring = None
+            self._draft_compact_page_size = self.page_size
+            self._warned_megakernel_head_eager = False
+            self._simulated_acc_len_rng = (up.simulated_acc_len_generator(target_worker.random_seed)
+                                           if up.SIMULATE_ACC_LEN > 0 else None)
+            self._sharded_greedy_logits = False
+            self._aux_graphs, self._megakernel_aux_graphs, self._megakernel_tails = {}, {}, {}
+            self._mamba_commit_buffers = self._kda_commit_buffers = None
+            self._use_commit_metadata = self._use_aux_graph = self._aux_overlap = self._tail_graph = False
+            self._megakernel_aux = self._megakernel_aux_caches = self._megakernel_kda = None
+            self._megakernel_accept = self._megakernel_sampled = self._megakernel_bcast = None
+            self._sim_ring = self._accept_target_buf = None
+            self._tail_variants_warned = self._kda_confirmed = False
+            self._accept_parity = self._aux_parity = 0
+            self._aux_stream = self._aux_done = None
+            self._batched_small_copy = False
+            self._init_verify_planner()  # static ragged-verify mode: only the (off) info dumper
             if get_parallel().tp_rank == 0:
                 logger.info("Spyre DFLASH: %s, block %d, taps %s, drafter replicated on every rank%s",
                             os.path.basename(path.rstrip("/")), self.block_size, self.dflash_cfg.target_layer_ids,
@@ -516,7 +537,7 @@ def spyre_dflash_worker_cls():
                 draft_token_num=n,
                 device=device,
             )
-            kv_loc_plan = self.target_worker.model_runner.kv_index_translator.plan(
+            iteration_ids = self.target_worker.model_runner.runner_ids.plan(
                 req_pool_indices=batch.req_pool_indices,
                 seq_lens=prefix_lens,
                 seq_lens_cpu=batch.seq_lens_cpu if batch.seq_lens_cpu is not None else draft_input.nxt_kv_lens_cpu,
@@ -529,7 +550,7 @@ def spyre_dflash_worker_cls():
                 draft_token_num=n,
                 custom_mask=tree.tree_mask.reshape(-1).to(device),
                 capture_hidden_mode=up.CaptureHiddenMode.FULL,
-                kv_loc_plan=kv_loc_plan,
+                iteration_ids=iteration_ids,
             )
             verify_input.spyre_tree_parents = [parents]
             batch.out_cache_loc = verify_out_cache_loc
@@ -842,7 +863,8 @@ def spyre_dflash_worker_cls():
             return tokens
 
         def _append_target_hidden_to_draft_kv_by_loc(self, *, target_hidden, cache_loc, positions,
-                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None):
+                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None,
+                                                     swa_cache_loc=None, projected=False):
             if target_hidden is None or target_hidden.numel() == 0:
                 return
             if self._drafter is None:

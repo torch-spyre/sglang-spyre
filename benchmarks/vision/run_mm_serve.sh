@@ -26,7 +26,7 @@ export VLLM_CACHE_ROOT=/tmp/fin-vision-vllm-$LEG
 [ "$LEG" = vllm ] && export TORCHINDUCTOR_CACHE_DIR=/tmp/fin-vision-ind-vllm
 if [ "$LEG" = sglang ]; then
   export TORCH_DEVICE_BACKEND_AUTOLOAD=0 SGLANG_SPYRE_VISION=1 PYTHONPATH=$SRC:$PYTHONPATH
-  SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 32768 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 --disable-radix-cache --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level warning --skip-server-warmup ${EXTRA_SERVER:-}"
+  SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 32768 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 --disable-radix-cache --disable-decode-cuda-graph --disable-prefill-cuda-graph --host 127.0.0.1 --port $PORT --log-level warning --skip-server-warmup ${EXTRA_SERVER:-}"
 else
   SERVER="$VLLM serve $M --load-format auto --tensor-parallel-size $TP --max-model-len 32768 --host 127.0.0.1 --port $PORT"
 fi

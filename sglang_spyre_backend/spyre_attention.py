@@ -15,7 +15,7 @@
 """Paged KV-cache attention for Spyre: a dense head-major page tensor and online softmax.
 
 Framework-neutral half of ``spyre_inference/v1/attention/backends/spyre_attn.py`` at
-spyre-inference 3e880fc (warmup recording of ``v1/attention/warmup.py`` lives in
+spyre-inference 3d196a50 (warmup recording of ``v1/attention/warmup.py`` lives in
 ``SpyreAttentionImpl.record_graphs``; the SGLang adapter is ``attention.py``).
 
 A page is stored as ``[num_kv_heads, block_size, head_size]``, which needs no permute before
@@ -68,6 +68,7 @@ from sglang_spyre_backend.ops.layout import (
 from sglang_spyre_backend.ops.page_attn_prefill import page_attn_prefill_kernel
 from sglang_spyre_backend.ops.reshape_and_cache import reshape_and_cache_kernel
 from sglang_spyre_backend.spyre_attn_bucketer import (
+    PREFILL_PAGE_GRANULARITY,
     BatchedDecodePlan,
     BucketerConfig,
     DynamicRange,
@@ -361,6 +362,26 @@ _scatter_rows_compiled = canonical_dispatch(torch.compile(_scatter_rows_kernel, 
 _reshape_compiled = canonical_dispatch(torch.compile(reshape_and_cache_kernel, dynamic=False))
 
 
+def _without_sdsc_reuse(fn):
+    """Compile ``fn`` with one SDSC per op: reusing one in a bundle that scatters faults
+    the card (torch-spyre#7169), which the fp8 store hits. Scoped to this graph so other
+    compiles keep reuse. The kernel cache is bypassed too: its key ignores sdsc_cache."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        from torch_spyre._inductor import config as spyre_config
+
+        with spyre_config.patch(sdsc_cache=False, spyre_kernel_cache=False):
+            return fn(*args, **kwargs)
+
+    return run
+
+
+_reshape_fp8_compiled = _without_sdsc_reuse(
+    canonical_dispatch(torch.compile(reshape_and_cache_kernel, dynamic=False))
+)
+
+
 # ---------------------------------------------------------------------------------------
 # Token-slot moves (sglang-spyre: SGLang's move_kv_cache after a tree verify accept)
 # ---------------------------------------------------------------------------------------
@@ -432,19 +453,24 @@ _PAGE_GROUP_MAX_QUERY_WIDTH = 1024
 _T = TypeVar("_T")
 
 
-def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+def _groups_prefill_pages(num_heads: int, head_size: int) -> bool:
     # Measured: grouping helps every shape up to num_heads * head_size = 1024 and regresses some
-    # beyond it. A group over most of a short context is slower too.
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    # beyond it.
+    return num_heads * head_size <= _PAGE_GROUP_MAX_QUERY_WIDTH
+
+
+def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
-    # A divisor of num_blocks itself, which need not be a multiple of the group.
+    # A divisor of num_blocks itself, which need not be a multiple of the group. At most a
+    # quarter of it: a group over most of a short context is slower.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
 
 
 def _prefill_page_group_for_range(page_range: DynamicRange, num_heads: int, head_size: int) -> int:
     """Return the prefill page group for a page range: a divisor of its granularity, so it
     divides every page count in the range."""
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
     return math.gcd(_PAGE_GROUP, page_range["granularity"])
 
@@ -643,6 +669,13 @@ class SpyreAttentionMetadataBuilder:
         self._attn_bucketer = SpyreAttnBucketer(
             bucketer_config,
             declare_pages=declare_pages,
+            # Prefill rounds its page counts to the page group it gathers per trip; a query too
+            # wide to group walks one page per trip, so its counts need no rounding.
+            prefill_granularity=(
+                PREFILL_PAGE_GRANULARITY
+                if _groups_prefill_pages(self.num_heads, self.head_size)
+                else 1
+            ),
             sliding_window=self.sliding_window,
             kv_row=(self.num_kv_heads, self.head_size),
             kv_pages=kv_pages,
@@ -1624,7 +1657,8 @@ class SpyreAttentionImpl:
         )
         k_rows, v_rows = self.kv_slot_views(kv_cache)
         k_scale, v_scale = self._kernel_kv_scales()
-        _reshape_compiled(key, value, k_rows, v_rows, write_index, k_scale=k_scale, v_scale=v_scale)
+        reshape = _reshape_fp8_compiled if self.kv_cache_fp8 else _reshape_compiled
+        reshape(key, value, k_rows, v_rows, write_index, k_scale=k_scale, v_scale=v_scale)
         return k_rows
 
     # ------------------------------------------------------------------
@@ -1678,7 +1712,8 @@ class SpyreAttentionImpl:
                 src.numel(),
                 self.num_kv_heads,
             )
-            _reshape_compiled(key, value, k_rows, v_rows, prepared.dst_index)
+            reshape = _reshape_fp8_compiled if self.kv_cache_fp8 else _reshape_compiled
+            reshape(key, value, k_rows, v_rows, prepared.dst_index)
             return
         src_index = self.kv_write_index(src.to(torch.int64), device)
         dst_index = self.kv_write_index(dst.to(torch.int64), device)

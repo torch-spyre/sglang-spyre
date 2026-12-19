@@ -229,6 +229,14 @@ def _install_post_load_hook() -> None:
             from sglang_spyre_backend import profiling
 
             profiling.install()
+            # spyre-inference #1915: SGLang freezes the GC heap only after CUDA
+            # graph capture, which Spyre skips. Without it each gen-2 collection
+            # rescans the loaded model, and at TP>1 the other ranks wait for it
+            # at the next all-reduce.
+            import gc
+
+            gc.collect()
+            gc.freeze()
         return result
 
     ModelRunner.load_model = _spyre_load_model

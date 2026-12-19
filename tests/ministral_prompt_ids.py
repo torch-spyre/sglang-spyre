@@ -42,7 +42,7 @@ out["hf"] = proc(text=prompt, images=[img], return_tensors="pt")["input_ids"][0]
 try:
     from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
     from sglang.srt.server_args import ServerArgs
-    from sglang.srt.utils.hf_transformers_utils import get_processor
+    from sglang.srt.hf_transformers.processor import get_processor
     from transformers import AutoConfig
 
     import_processors("sglang.srt.multimodal.processors")

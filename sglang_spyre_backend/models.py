@@ -375,7 +375,7 @@ def install() -> None:
 
 
 def _patch_config_parse() -> None:
-    from sglang.srt.utils.hf_transformers import config as hf_config_mod
+    from sglang.srt.hf_transformers import config as hf_config_mod
 
     parser_cls = hf_config_mod.HfModelConfigParser
     if getattr(parser_cls, "_spyre_patched", False):
@@ -439,6 +439,11 @@ def post_load(model: torch.nn.Module) -> None:
                 "moved it; update configure_gemma4_moe_layers."
             )
         _one_allreduce_applies()  # decide before the blocks are traced
+        # spyre-inference #1912: Gemma-4 measured close to fp32 with 2-byte norms.
+        # Gemma-4 builds every Gemma4RMSNorm with scale_shift=0, so the weight needs no fold.
+        for norm in body.modules():
+            if type(norm).__name__ in ("RMSNorm", "Gemma4RMSNorm") and not getattr(norm, "scale_shift", 0.0):
+                norm.spyre_activation_dtype = True
         if _moe_in_graph():
             # The in-graph expert loop is a for_each_tile scan whose while_loop lowering reads the
             # loop index with .item(); the block graphs compile without fullgraph, which then needs

@@ -30,6 +30,7 @@ REFERENCE_TOKENS = 200
 
 @pytest.fixture(scope="module")
 def setup(tmp_path_factory):
+    cpu.require_harness()  # skip with the refusal when the harness cannot run here
     root = tmp_path_factory.mktemp("eagle-harness")
     target = cpu.write_target(str(root / "target"))
     draft = cpu.write_draft(str(root / "draft"))

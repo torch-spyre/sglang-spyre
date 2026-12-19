@@ -24,11 +24,9 @@ from PIL import Image  # noqa: E402
 
 def main():
     sys.path.insert(0, os.path.dirname(__file__))
-    from sglang_vision_e2e import _allow_spyre_gemma4_backends
 
     import sglang as sgl
 
-    _allow_spyre_gemma4_backends()
     model, ref_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
     os.makedirs(out, exist_ok=True)
     n_text = int(os.environ.get("MM_TEXT_TOKENS", "8192"))

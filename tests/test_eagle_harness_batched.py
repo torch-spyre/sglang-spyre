@@ -29,6 +29,10 @@ import torch  # noqa: E402
 NEW_TOKENS = 48
 PROMPT_LENS = (37, 23, 51, 30)
 
+pytestmark = pytest.mark.skipif(
+    (reason := cpu.harness_unusable_reason()) is not None, reason=reason or ""
+)
+
 
 @contextmanager
 def _gdn_device(on: bool):

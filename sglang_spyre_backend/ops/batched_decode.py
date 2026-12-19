@@ -31,7 +31,7 @@ wide for that, are not tied to a sequence: the host assigns each one to a sequen
 and a ``[slots, rows]`` one-hot then merges each sequence's block slots into its output row,
 so no shape depends on the batch size.
 
-Ported verbatim from ``spyre_inference/v1/attention/ops/batched_decode.py`` at spyre-inference 3e880fc
+Ported verbatim from ``spyre_inference/v1/attention/ops/batched_decode.py`` at spyre-inference 3d196a50
 (only the import paths differ).
 """
 
