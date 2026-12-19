@@ -1,5 +1,83 @@
 # Spyre parity benchmark
 
+## TP4 serving vs vLLM: Granite-3.3-8B and Gemma-4 26B-A4B (2026-12-19)
+
+Both models use spyre-inference's own serve recipe, 4 concurrent requests, chunked prefill 512,
+100 prompts from a CICS-like trace and `--ignore-eos`. The client is the same `vllm bench serve`
+for both servers. vLLM is 0.34.0 + spyre-inference `3e880fc` with the recipe's own flags. All legs
+ran on one 4-card pod (NUMA node 0), with one warm-up pass before each timed pass and a fresh
+inductor cache per SGLang leg. A leg counts only if the 1-min load stayed at or below 22 over
+its timed pass (sampled every 15 s); a leg over that was rerun.
+
+At `--tp-size 4` the platform applies two host defaults:
+- It binds the server to the cards' NUMA node and splits the threads over that node's cores
+  (`SPYRE_NUMA_BIND=0` opts out).
+- It sets spyre-comms all-reduce ranges so a 512-row prefill step's all-reduce uses
+  ReduceScatterAllGather (`SPYRE_TP4_AR_RANGES=0` opts out). The split is 4 MiB by default and
+  2162688 B (384 x 2816 x 2) for Gemma-4 26B.
+
+The CP-SAT core-division planner runs deterministically (`SPYRE_COMPILE_DETERMINISTIC=1`) only for
+GDN models (Qwen3.5, Qwen3-Next). Other models use torch-spyre's default planner, as vLLM does.
+
+vLLM runs in two configurations:
+- **default**: the recipe as is.
+- **same env**: the same NUMA bind and all-reduce ranges set by hand (`taskset -c 0-23,48-71`,
+  `SPYRE_NUM_CPUS=24`, the 7 `COLL_ALLREDUCE_*_RANGE` values).
+
+Each cell is output tok/s, TTFT p50/p99, TPOT p50 and ITL p50 (ms).
+
+### `ibm-granite/granite-3.3-8b-instruct` (revision `51dd4bc`)
+
+```
+SPYRE_DEVICE_LM_HEAD=1 SPYRE_DEVICE_EMBED=1 SPYRE_GUARD_SKIP=1 \
+python -m sglang_spyre_backend.launch_server --model-path ibm-granite/granite-3.3-8b-instruct \
+  --tp-size 4 --max-running-requests 4 --chunked-prefill-size 512 --context-length 8192 \
+  --max-total-tokens 131072 --enable-mixed-chunk --device cpu --skip-server-warmup
+```
+
+Three rounds of four legs each, in rotated order. "SGLang" is the default planner; "SGLang det20"
+sets `SPYRE_COMPILE_DETERMINISTIC=1` and is shown for comparison.
+
+| round | vLLM default | vLLM same env | SGLang | SGLang det20 | SGLang / default | SGLang / same env |
+|---|---|---|---|---|---:|---:|
+| 1 | 59.95, 517/1553, 62.3, 56.4 | 61.71, 454/1316, 61.0, 55.6 | 63.22, 452/1483, 59.0, 54.0 | 62.68, 462/1334, 60.0, 53.8 | 1.055 | 1.025 |
+| 2 | 60.87, 515/1547, 61.0, 55.3 | 61.62, 454/1134, 61.2, 55.6 | 63.34, 464/1489, 58.9, 53.7 | 62.45, 464/1345, 60.3, 53.8 | 1.041 | 1.028 |
+| 3 | 58.22, 525/1594, 64.2, 58.0 | 62.05, 457/1309, 60.9, 55.4 | 63.49, 458/1165, 58.9, 53.7 | 63.25, 472/1359, 59.2, 53.5 (*) | 1.090 | 1.023 |
+
+(*) The round-3 det20 leg stayed over the load limit in 3 tries (timed loadmax 29.9). It is shown, not counted.
+
+- Against vLLM default, SGLang is better on tok/s, TTFT p50, TPOT and ITL in every round. TTFT p99
+  is also better in every round (median 1483 vs 1553).
+- Against vLLM same env, SGLang is better on tok/s (1.023-1.028x), TPOT and ITL in every round.
+  TTFT p50 is within ~1% (median 458 vs 454 ms). TTFT p99 is noisy at 100 prompts and behind
+  (median 1483 vs 1309 ms).
+- Quality: on the 20-prompt greedy gate against vLLM, SGLang gives 13 exact, 7 near-ties and 0 real
+  divergences.
+
+### `google/gemma-4-26B-A4B-it` (revision `4d7ae49`, text)
+
+Recipe `serve_gemma4-26b-a4b-it_tp4_aiops` (max model len 32768, prefix caching, chunked prefill,
+temperature 0.1), with 4 sequences and concurrency 4. The AIOPS dataset is not available on the
+pod, so the Granite trace stands in.
+
+```
+SPYRE_DEVICE_LM_HEAD=1 \
+python -m sglang_spyre_backend.launch_server --model-path google/gemma-4-26B-A4B-it \
+  --tp-size 4 --max-running-requests 4 --chunked-prefill-size 512 --context-length 32768 \
+  --dtype float16 --max-total-tokens 131072 --enable-mixed-chunk --device cpu --skip-server-warmup
+```
+
+| round | vLLM default | vLLM same env | SGLang | SGLang / default | SGLang / same env |
+|---|---|---|---|---:|---:|
+| 1 | 44.49, 725/2417, 81.9, 69.6 | 47.57, 674/1938, 78.4, 67.9 | 48.99, 671/1977, 76.4, 66.6 | 1.101 | 1.030 |
+| 2 | 42.52, 727/2133, 88.4, 76.1 | 48.03, 671/2229, 77.9, 67.7 | 49.89, 668/2267, 74.9, 65.4 | 1.173 | 1.039 |
+
+- Against vLLM default, SGLang is better on tok/s, TTFT p50, TPOT and ITL in both rounds. TTFT p99
+  is better on the median (2122 vs 2275 ms); round 2 alone is behind (+134 ms).
+- Against vLLM same env, SGLang is better on tok/s, TTFT p50, TPOT and ITL in both rounds. TTFT p99
+  is behind by 38-39 ms.
+- Quality: on 100 prompts against HF fp32, SGLang's top-1 agreement is 67 vs vLLM's 66, and the gate passes.
+
 ## SGLang vs vLLM on five MMLU items (2026-11-01)
 
 The machine-readable record is

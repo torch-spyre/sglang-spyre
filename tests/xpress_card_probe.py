@@ -24,6 +24,7 @@ for _k, _v in dict(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1
 
 from sglang_spyre_backend import spyre_compile_guard  # noqa: E402
 
+os.environ.setdefault("SPYRE_COMPILE_DETERMINISTIC", "1")  # this probe keeps the fixed CP-SAT plans
 spyre_compile_guard.set_env_defaults()  # deterministic CP-SAT: env before torch_spyre is imported
 import torch  # noqa: E402
 import torch_spyre  # noqa: E402

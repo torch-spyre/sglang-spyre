@@ -59,6 +59,9 @@ def test_tp_config_accepts_tp_world(monkeypatch):
     from sglang_spyre_backend.platform import SpyreSRTPlatform
 
     monkeypatch.delenv("SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS", raising=False)
+    # The TP4 host defaults would bind this process and set spyre-comms envs (test_tp4_host_defaults.py).
+    monkeypatch.setenv("SPYRE_NUMA_BIND", "0")
+    monkeypatch.setenv("SPYRE_TP4_AR_RANGES", "0")
     SpyreSRTPlatform._configure_tensor_parallel(_args(tp_size=4))
     assert os.environ[TP_SIZE_ENV] == "4"
     assert os.environ["SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"] == "1"

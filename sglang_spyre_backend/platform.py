@@ -147,10 +147,33 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
             )
             server_args.disable_overlap_schedule = not encoder_overlap
 
+        # spyre-inference's TorchSpyreScheduler (SPYRE_MAX_NUM_PARTIAL_PREFILLS, default 1) lets
+        # one sequence prefill per step: prefill attention runs one kernel per sequence padded to
+        # its own query bucket, so topping a batch up with a short chunk of the next prompt costs
+        # a full-width prefill, and that prompt then misses the prefix its predecessor is still
+        # writing. SGLang's equivalent cap is prefill_max_requests (the continuing chunk counts).
+        # Speculative serving keeps SGLang's admission: its batched verify paths fill the decode batch at once.
+        if not getattr(server_args, "is_embedding", False) and getattr(
+            server_args, "speculative_algorithm", None
+        ) is None and getattr(server_args, "prefill_max_requests", 0) is None:
+            import os
+
+            cap = int(os.environ.get("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1"))
+            if cap > 0:
+                server_args.prefill_max_requests = cap
+
         # The first request traces and compiles every decoder block; raise the
         # watchdog so that warmup does not count as a hung forward.
         if getattr(server_args, "watchdog_timeout", 300) < 3600:
             server_args.watchdog_timeout = 3600
+
+        # Deterministic CP-SAT plans (spyre_compile_guard) only where they are needed: the GDN delta verify of
+        # Qwen3.5-style hybrids lowers wrongly under some multi-worker plans. Every other model compiles with
+        # torch-spyre's default planner, as vLLM does. Set before the ranks spawn; they inherit it.
+        import os
+
+        if "SPYRE_COMPILE_DETERMINISTIC" not in os.environ and _gdn_model(server_args):
+            os.environ["SPYRE_COMPILE_DETERMINISTIC"] = "1"
 
         self._configure_tensor_parallel(server_args)
 
@@ -169,11 +192,25 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         tp = int(getattr(server_args, "tp_size", 1) or 1)
         os.environ[TP_SIZE_ENV] = str(tp)
         _pin_cards_for_job(tp)
-        # Spawn threads: split the host cores across the rank processes.
+        # TP4 host defaults (Granite-3.3-8B TP4 bs4: NUMA bind 1.04-1.06x, all-reduce ranges a further 1.02-1.04x
+        # tok/s); both before the thread split and the rank spawn.
+        bound = _bind_to_card_numa_node(tp)
+        ranges = _apply_allreduce_ranges(tp, model=_model_key(server_args) if tp == 4 else None)
+        if bound is not None or ranges:
+            import sys
+
+            # stderr, as the device-selection line: server logging is not configured yet here.
+            print(
+                f"Spyre TP4 host defaults: numa_node={bound and bound[0]} cores={bound and bound[1]} "
+                f"allreduce_ranges={ranges} rsag_from={os.environ.get('COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE')} "
+                "(opt out: SPYRE_NUMA_BIND=0, SPYRE_TP4_AR_RANGES=0)",
+                file=sys.stderr, flush=True,
+            )
+        # Spawn threads: split the host cores (the bound node's, unless SPYRE_NUM_CPUS is set) across the ranks.
         try:
             from sglang_spyre_backend.threading_config import configure_threading
 
-            configure_threading(worker_count=tp)
+            configure_threading(worker_count=tp, cpu_count=bound and bound[1])
         except Exception as exc:
             import logging
 
@@ -518,3 +555,154 @@ def _pin_cards_for_job(tp: int) -> None:
         f"ibm.spyrecomms.{os.geteuid()}.sglang-{os.getpid()}-cards-{'-'.join(devices)}",
     )
 
+
+
+# spyre-comms all-reduce selection for TP4. The library takes the first algorithm in its pool whose
+# COLL_ALLREDUCE_<ALGO>_RANGE ("lo,hi" bytes, inclusive, of the largest input) holds the message; at 4 MiB
+# (a 512-row fp16 [512, 4096] step) it picks PairwisePow2. ReduceScatterAllGather takes that size in 1061 us
+# against 1497 us (4-card microbench, 3 rounds), and is slower at 1 MiB (722 vs 586 us), so the threshold is
+# 4 MiB: every algorithm the pool tries before RSAG is ranged to [0, 4 MiB), RSAG to [4 MiB, inf). Decode-size
+# messages (32 KiB) keep Offload_AllGatherSum, whose built-in range ends at 512 KiB.
+_AR_SPLIT_BYTES = 4 * 1024 * 1024
+# Per model type, where the 4-card microbench at the model's own hidden size put the split. Gemma-4 26B A4B
+# (hidden 2816, fp16): RSAG beats the default in every round from 384 rows (2162688 B: 738 vs 776 us; the
+# 512-row mixed step 822 vs 1051 us; the stacked FFN pair 1347 vs 1986 us) and loses at 192 rows (755 vs 511 us).
+_AR_SPLIT_BYTES_BY_MODEL = {("gemma4", 2816): 384 * 2816 * 2}
+_AR_PRE_RSAG_ALGOS = (
+    "PAIRWISEPOW2",
+    "SELFLESS_ALLGATHERSUM",
+    "BITREEBCAST",
+    "LINEARBCAST",
+    "GATHERSUMBCAST",
+    "ALLGATHERSUM",
+)
+
+
+def _allreduce_ranges(split: int) -> dict:
+    """RSAG from ``split`` bytes up; every algorithm the pool tries before it below ``split``."""
+    return {
+        "COLL_ALLREDUCE_REDUCESCATTERALLGATHER_RANGE": f"{split},inf",
+        **{f"COLL_ALLREDUCE_{algo}_RANGE": f"0,{split - 1}" for algo in _AR_PRE_RSAG_ALGOS},
+    }
+
+
+_TP4_ALLREDUCE_RANGES = _allreduce_ranges(_AR_SPLIT_BYTES)
+
+
+def _model_key(server_args) -> tuple | None:
+    """``(model_type, hidden_size)`` of the served model's config, the text config's hidden size for a
+    multimodal wrapper (None when the config cannot be read)."""
+    try:
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(
+            server_args.model_path,
+            revision=getattr(server_args, "revision", None),
+            trust_remote_code=bool(getattr(server_args, "trust_remote_code", False)),
+        )
+        text = getattr(cfg, "text_config", None) or cfg
+        return getattr(cfg, "model_type", None), getattr(text, "hidden_size", None)
+    except Exception:
+        return None
+
+
+def _apply_allreduce_ranges(tp: int, environ=None, model: tuple | None = None) -> bool:
+    """Default the TP4 all-reduce ranges (``SPYRE_TP4_AR_RANGES=0`` opts out). Left alone when the user set
+    ``COLL_ALLREDUCE_ALGO`` or any ``COLL_ALLREDUCE_*_RANGE``. Set before the ranks spawn, which inherit it.
+    ``model`` is ``(model_type, hidden_size)``: a model measured at its own sizes takes its split from
+    ``_AR_SPLIT_BYTES_BY_MODEL``, every other model the 4 MiB one."""
+    import os
+
+    env = os.environ if environ is None else environ
+    if tp != 4 or env.get("SPYRE_TP4_AR_RANGES", "1") == "0":
+        return False
+    if any(k == "COLL_ALLREDUCE_ALGO" or (k.startswith("COLL_ALLREDUCE_") and k.endswith("_RANGE")) for k in env):
+        return False
+    env.update(_allreduce_ranges(_AR_SPLIT_BYTES_BY_MODEL.get(model, _AR_SPLIT_BYTES)))
+    return True
+
+
+def _parse_cpulist(s: str) -> list[int]:
+    out = []
+    for part in s.strip().split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out.extend(range(int(a), int(b) + 1))
+        elif part:
+            out.append(int(part))
+    return out
+
+
+def _bind_to_card_numa_node(
+    tp: int, environ=None, sysfs: str = "/sys", affinity=None, setaffinity=None
+) -> tuple[int, int] | None:
+    """At TP4, when every card of the job sits on one NUMA node, run the server (and every process it spawns)
+    on that node's CPUs, as ``taskset -c <node cpus>`` would (``SPYRE_NUMA_BIND=0`` opts out). Card r is
+    ``AIU_WORLD_RANK_<id>`` with id the r-th ``SPYRE_DEVICES`` entry, or r. Returns (node, physical cores in
+    the bound set) for the thread split, or None when nothing was bound."""
+    import os
+
+    env = os.environ if environ is None else environ
+    if tp != 4 or env.get("SPYRE_NUMA_BIND", "1") == "0" or not hasattr(os, "sched_getaffinity"):
+        return None
+    ids = [d.strip() for d in env.get("SPYRE_DEVICES", "").split(",") if d.strip()] or [str(r) for r in range(tp)]
+    nodes = set()
+    for i in ids:
+        addr = env.get(f"AIU_WORLD_RANK_{i}")
+        if not addr:
+            return None
+        try:
+            with open(f"{sysfs}/bus/pci/devices/{addr}/numa_node") as f:
+                nodes.add(int(f.read()))
+        except (OSError, ValueError):
+            return None
+    if len(nodes) != 1 or min(nodes) < 0:
+        return None
+    node = nodes.pop()
+    current = set(affinity if affinity is not None else os.sched_getaffinity(0))
+    try:
+        with open(f"{sysfs}/devices/system/node/node{node}/cpulist") as f:
+            cpus = set(_parse_cpulist(f.read())) & current
+    except (OSError, ValueError):
+        return None
+    if not cpus:
+        return None
+    if cpus != current:
+        (setaffinity or os.sched_setaffinity)(0, cpus)
+    physical = 0
+    for c in cpus:
+        try:
+            with open(f"{sysfs}/devices/system/cpu/cpu{c}/topology/thread_siblings_list") as f:
+                physical += min(s for s in _parse_cpulist(f.read()) if s in cpus) == c
+        except (OSError, ValueError):
+            physical += 1
+    return node, physical
+
+
+_GDN_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text", "qwen3_next")
+
+
+def _gdn_model(server_args) -> bool:
+    """True when the served model (or its text config) has Gated DeltaNet layers: a Qwen3.5 / Qwen3-Next model
+    type or ``linear_attention`` in ``layer_types``. Reads only ``config.json``; False if it cannot be read."""
+    import json
+    import os
+
+    path = getattr(server_args, "model_path", None)
+    if not path:
+        return False
+    try:
+        if os.path.isdir(path):
+            cfg_path = os.path.join(path, "config.json")
+        else:
+            from transformers.utils import cached_file
+
+            cfg_path = cached_file(path, "config.json", revision=getattr(server_args, "revision", None))
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    for c in (cfg, cfg.get("text_config") or {}):
+        if c.get("model_type") in _GDN_MODEL_TYPES or "linear_attention" in (c.get("layer_types") or []):
+            return True
+    return False
