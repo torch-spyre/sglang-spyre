@@ -53,7 +53,11 @@ class cpsat_seed:
 def set_env_defaults() -> None:
     """Before torch_spyre is imported (and inherited by spawned workers)."""
     if deterministic():
-        os.environ.setdefault("SPYRE_NUM_CPUS", "1")
+        # SPYRE_NUM_CPUS=1 sizes torch-spyre's CP-SAT pool to one worker. The host thread split reads the same
+        # variable (threading_config), so mark a value set here as the planner's alone: the ranks keep their cores.
+        if "SPYRE_NUM_CPUS" not in os.environ:
+            os.environ["SPYRE_NUM_CPUS"] = "1"
+            os.environ["SPYRE_NUM_CPUS_PLANNER_ONLY"] = "1"
         os.environ.setdefault("CPSAT_TIME_LIMIT_SECONDS", os.environ.get("SPYRE_CPSAT_WALL_BACKSTOP", "1800"))
 
 
