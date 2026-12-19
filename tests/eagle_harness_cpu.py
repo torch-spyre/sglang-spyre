@@ -497,8 +497,10 @@ def build_scheduler(args):
     return Scheduler(args, port_args)
 
 
-def generate(scheduler, prompt: List[int], max_new_tokens: int, rid: str = "r0", max_steps: int = 10_000):
-    """Greedy-generate through the scheduler's own loop (ingest replaced by a direct request)."""
+def generate(scheduler, prompt: List[int], max_new_tokens: int, rid: str = "r0", max_steps: int = 10_000,
+             info: Optional[dict] = None):
+    """Greedy-generate through the scheduler's own loop (ingest replaced by a direct request). ``info`` (a dict)
+    receives the request's ``cached_tokens`` (radix prefix-hit tokens, the server log's #cached-token)."""
     from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
     from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -532,6 +534,8 @@ def generate(scheduler, prompt: List[int], max_new_tokens: int, rid: str = "r0",
             scheduler.process_batch_result(batch, result)
         scheduler.last_batch = batch
         if r.finished():
+            if info is not None:
+                info["cached_tokens"] = int(getattr(r, "cached_tokens", 0) or 0)
             # SGLang 0.5.23 keeps a spec round's over-accepted tail in output_ids and caps the emitted output at
             # finished_len (Req.update_finish_state); return what a client receives.
             out, cap = list(r.output_ids), getattr(r, "finished_len", None)
