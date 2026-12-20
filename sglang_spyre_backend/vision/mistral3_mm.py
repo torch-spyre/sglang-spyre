@@ -62,6 +62,26 @@ def _get_image_feature(self, items) -> torch.Tensor:
     return torch.cat(rows, dim=0)
 
 
+def patch_llava_processor_cache() -> None:
+    """SGLang 0.5.23's ``LlavaMultimodalProcessor`` (the Mistral3/Llava wrapper) delegates to an ``inner`` processor
+    and never runs ``BaseMultimodalProcessor.__init__``, so it has no ``mm_preprocess_cache``: the tokenizer
+    manager's ``flush_cache`` (POST /flush_cache, needed with the prefix cache on) raised AttributeError after
+    the scheduler had flushed, and shutdown logged the same error. Delegate the clear to ``inner``. Idempotent."""
+    from sglang.srt.multimodal.processors import llava
+
+    cls = getattr(llava, "LlavaMultimodalProcessor", None)
+    if cls is None or getattr(cls, "_spyre_cache_patch", False):
+        return
+
+    def clear_preprocess_cache(self):
+        inner = getattr(self, "inner", None)
+        if inner is not None and hasattr(inner, "clear_preprocess_cache"):
+            inner.clear_preprocess_cache()
+
+    cls.clear_preprocess_cache = clear_preprocess_cache
+    cls._spyre_cache_patch = True
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED or not enabled():
@@ -138,4 +158,4 @@ def warmup(model) -> None:
         model.vision_tower.warmup()
 
 
-__all__ = ["install", "is_vision_model", "post_load", "warmup"]
+__all__ = ["install", "is_vision_model", "patch_llava_processor_cache", "post_load", "warmup"]

@@ -247,6 +247,16 @@ def activate():
             ready_attr="register",
         )
 
+        # Image serving with the prefix cache (vision.mistral3_mm): SGLang's LlavaMultimodalProcessor wrapper
+        # (Ministral-3) skips the base __init__, so /flush_cache raised on its missing mm_preprocess_cache.
+        # The tokenizer process builds the processor, so the fix is installed here, in every process.
+        _install_when_imported(
+            "sglang.srt.multimodal.processors.llava",
+            "sglang_spyre_backend.vision.mistral3_mm",
+            "patch_llava_processor_cache",
+            ready_attr="LlavaMultimodalProcessor",
+        )
+
         # --speculative-algorithm DFLASH with SPYRE_DFLASH=1 (dflash_worker): sglang's DFlashWorkerV2 with the
         # Spyre DFlash2 drafter in place of its draft model runner.
         _install_when_imported(

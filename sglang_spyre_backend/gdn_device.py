@@ -1077,6 +1077,17 @@ class DeviceGDNStates:
             if _oor.ON:
                 _oor.add("dl", 1e3 * (_oor.now() - _t), "dl_n")
 
+    def alias(self, layer_id: int, src: int, dst: int) -> bool:
+        """``dst`` takes ``src``'s card state of ``layer_id`` (mamba radix track / copy-on-write) without a copy:
+        entries are immutable ``(conv, hi, lo)`` tuples (every graph returns new tensors and nothing writes an
+        entry in place), so sharing them is a snapshot. False: ``src`` has no card state (the pool is current)."""
+        entry = self.entries.get((layer_id, int(src)))
+        if entry is None:
+            return False
+        self.entries[(layer_id, int(dst))] = entry
+        self._trace(f"alias from slot {src}", layer_id, dst, entry)
+        return True
+
     def drop(self, slots, layer_ids=None) -> None:
         slots = {int(s) for s in slots}
         for key in [k for k in self.entries if k[1] in slots]:
@@ -1175,15 +1186,19 @@ class DeviceGDNStates:
         self.tree_verifies += 1
         return y
 
-    def commit_batch(self, slots, steps, src_rows=None) -> None:
+    def commit_batch(self, slots, steps, src_rows=None, track_slots=None, track_steps=None) -> None:
         """Batch > 1 post-verify commit: ``slots[k]`` takes request ``src_rows[k]``'s (default ``k``) accepted
         node ``steps[k]`` in every layer of a :meth:`tree_verify_batch` (``scatter_mamba_states_after_mtp_verify``
-        semantics: entries with a negative slot or step are skipped)."""
+        semantics: entries with a negative slot or step are skipped). ``track_slots`` / ``track_steps``: the
+        same for SGLang's mamba radix track slots (``mamba_track_indices`` / ``mamba_steps_to_track``)."""
         src_rows = list(range(len(steps))) if src_rows is None else list(src_rows)
+        pairs = list(zip(slots, steps, src_rows))
+        if track_slots is not None:
+            pairs = list(zip(track_slots, track_steps, src_rows)) + pairs
         for layer_id, pend in self.pending.items():
             if not isinstance(pend, BatchPending):
                 raise RuntimeError("batch commit of a batch-1 device verify")
-            for slot, step, r in zip(slots, steps, src_rows):
+            for slot, step, r in pairs:
                 if slot < 0 or step < 0 or not 0 <= r < len(pend.slots):
                     continue
                 if not step < pend.lens[r]:
@@ -1212,14 +1227,21 @@ class DeviceGDNStates:
             self.entries[(layer_id, int(slot))] = (conv, hi, lo)
         return y
 
-    def commit(self, slot: int, step: int) -> None:
+    def commit(self, slot: int, step: int, track_slot: int = -1, track_step: int = -1) -> None:
         """The accepted node ``step`` becomes the committed card state of ``slot``
-        in every layer verified on the card (SGLang's post-verify commit)."""
+        in every layer verified on the card (SGLang's post-verify commit). ``track_slot >= 0`` and
+        ``track_step >= 0``: SGLang's mamba radix track, node ``track_step`` (an ancestor on the accepted
+        path) also becomes ``track_slot``'s state."""
         for layer_id, (vslot, states) in self.pending.items():
             if vslot != slot:
                 raise RuntimeError(f"device verify of slot {vslot} committed as slot {slot}")
             if not 0 <= step < len(states):
                 raise ValueError(f"accepted step {step} outside the {len(states)} verify rows")
+            if track_slot >= 0 and track_step >= 0:
+                if not track_step < len(states):
+                    raise ValueError(f"track step {track_step} outside the {len(states)} verify rows")
+                self.entries[(layer_id, int(track_slot))] = states[track_step]
+                self._trace(f"track step {track_step}", layer_id, track_slot, self.entries[(layer_id, track_slot)])
             self.entries[(layer_id, slot)] = states[step]
             self._trace(f"commit step {step}", layer_id, slot, self.entries[(layer_id, slot)])
         self.pending.clear()
@@ -1237,7 +1259,8 @@ class DeviceGDNStates:
         key = (tuple(conv_pool.shape[1:]), tuple(ssm_pool.shape[1:]), conv_dtype)
         return tuple(self._const(("zero_state", w, key), lambda w=w: make(w)) for w in ("conv", "hi", "lo"))
 
-    def prefill_chain(self, layer_id, host_params, slot, qkvz, ba, start, length, seeded, conv_pool, ssm_pool):
+    def prefill_chain(self, layer_id, host_params, slot, qkvz, ba, start, length, seeded, conv_pool, ssm_pool,
+                      snap=None):
         """agent-dyn (ts_upgrader) port, ``SPYRE_GDN_PREFILL_FORM=node``: rows ``start .. start+length-1`` as a chain
         of the card-proven node graph (one launch per token). The last state becomes the slot's resident card
         state. Returns ``y [R, HV*Dv]``, rows outside the request zero."""
@@ -1256,11 +1279,14 @@ class DeviceGDNStates:
             sel = sel.to(ba.dtype) if sel.dtype != ba.dtype else sel
             y, conv, hi, lo = fn(qkvz, ba, sel, y, *src, *tensors, *static)
             src = (conv, hi, lo)
+            if snap is not None and i + 1 - start == snap[0]:
+                self.entries[(layer_id, int(snap[1]))] = src  # mamba radix track: the state after snap[0] tokens
         self.entries[(layer_id, int(slot))] = src
         self.prefills = getattr(self, "prefills", 0) + 1
         return y
 
-    def prefill_chunks(self, layer_id, host_params, slot, qkvz, ba, start, length, seeded, conv_pool, ssm_pool):
+    def prefill_chunks(self, layer_id, host_params, slot, qkvz, ba, start, length, seeded, conv_pool, ssm_pool,
+                       snap=None):
         """``SPYRE_GDN_PREFILL_FORM=chunk`` (default): rows ``start .. start+length-1`` in chunks of
         ``SPYRE_GDN_PREFILL_K`` tokens, one :func:`_prefill_chunk_graph` launch per chunk (vs one per token for
         :meth:`prefill_chain`). Same contract as :meth:`prefill_chain`. The first card call of each (R, K) graph is
@@ -1278,8 +1304,12 @@ class DeviceGDNStates:
         cpu = self.device.type == "cpu"
         fn = _prefill_chunk_graph if cpu else _compiled_prefill_chunk(f"pc{rows}k{k}")
         cdt = torch.float16 if not cpu else qkvz.dtype
-        for s0 in range(start, start + length, k):
-            n = min(k, start + length - s0)
+        # chunk starts; ``snap = (n, dst)`` (mamba radix track) also cuts a chunk at start + n, so the state after
+        # n tokens is a chunk output (on SGLang's track grid n is a multiple of k: the same chunks as untracked)
+        cuts = sorted({*range(start, start + length, k), *([start + snap[0]] if snap is not None else [])}
+                      - {start + length})
+        for c_i, s0 in enumerate(cuts):
+            n = min(k, (cuts[c_i + 1] if c_i + 1 < len(cuts) else start + length) - s0)
             consts = tuple(self._const(("pfc", rows, k, s0, n, cdt, j), lambda j=j: prefill_chunk_consts(
                 rows, k, s0, n, cdt)[j]) for j in range(6))
             selk, selkT, lagsel, convsel, mask, eyek = consts
@@ -1308,6 +1338,8 @@ class DeviceGDNStates:
                     y, conv, hi, lo = fn(qkvz, ba, selk, selkT, y, *src, lagsel, convsel, mask, eyek, *tensors,
                                          *static)
             src = (conv, hi, lo)
+            if snap is not None and s0 + n - start == snap[0]:
+                self.entries[(layer_id, int(snap[1]))] = src  # mamba radix track: the state after snap[0] tokens
         self.entries[(layer_id, int(slot))] = src
         self.prefills = getattr(self, "prefills", 0) + 1
         return y

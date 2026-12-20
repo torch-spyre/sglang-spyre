@@ -34,10 +34,18 @@ Execution per forward mode (the backend reads the *logical* mode, as
   ``scatter_mamba_states_after_mtp_verify`` is replaced here by
   :func:`scatter_mamba_states_after_mtp_verify_torch` for host tensors.
 
+Mamba radix cache (SGLang's ``extra_buffer`` strategy, the platform's
+``support_mamba_cache_extra_buffer() -> True``): the forward's track plan
+(:meth:`SpyreGDNAttnBackend._build_track`) leaves the state at the tracked
+boundary in the request's ping-pong track slot -- the extend's chunk-boundary
+state (host chunked recurrence, or the card prefill chunk ending there), the
+decode step's state, or the verify node at ``mamba_steps_to_track`` in the
+post-verify commit. On the card a snapshot or a copy-on-write is an alias of the
+immutable ``(conv, hi, lo)`` entry, not a transfer.
+
 Unsupported (fail loudly): ragged verify,
-multi-item scoring, ReplaySSM rings, mamba radix tracking snapshots
-(``--enable-mamba-extra-buffer``; the platform keeps
-``support_mamba_cache_extra_buffer() -> False``).
+multi-item scoring, ReplaySSM rings, radix tracking with the deferred delta
+commit (``SPYRE_GDN_TREE_DELTA_DEFER=1``).
 """
 
 from __future__ import annotations
@@ -76,6 +84,10 @@ class SpyreGDNStep:
     draft_token_num: int = 0
     # tree verify: per request, the parent of each draft row (-1: the committed state)
     parents: Optional[list] = None
+    # mamba radix tracking (--mamba-radix-cache-strategy extra_buffer): per tracked request ``(row, dst_slot,
+    # n)``: after this forward, ``dst_slot`` holds the request's state after its first ``n`` tokens of this
+    # extend (decode: n = 1, the step's state). Verify tracks in the post-verify commit instead.
+    track: Optional[list] = None
 
 
 def tree_parents(next_token, next_sibling) -> list:
@@ -150,14 +162,23 @@ def gdn_core_from_mixed(
     return_intermediate_states: bool = False,
     recurrence: str = "auto",
     chunk_size: int = gdn.DEFAULT_CHUNK_SIZE,
+    state_at: Optional[int] = None,
 ):
     """Conv + gates + delta rule on ``[B, T, C]`` mixed qkv (fp32, host).
 
     Same composition as :func:`qwen3_5_gdn.gdn_layer_forward` minus the
     projection split and the gated norm. Returns ``(core [B, T, HV, Dv],
     conv_state, ssm_state, inter_conv | None, inter_ssm | None)``.
+
+    ``state_at = L`` (``0 < L <= T``, mamba radix tracking): also return
+    ``(conv_L, ssm_L)``, the states after the first ``L`` tokens, as a 6th
+    result. The chunked recurrence reads them at its chunk boundary (L a
+    multiple of ``chunk_size``, as SGLang's track grid is), the token loop from
+    its per-token states; the other results are those of the untracked call.
     """
     seq_len = mixed_qkv.shape[1]
+    if state_at is not None and not 0 < int(state_at) <= seq_len:
+        raise ValueError(f"state_at {state_at} outside the {seq_len}-token extend")
     inter_conv = None
     if seq_len == 1 and not return_intermediate_states:
         conv_out, new_conv = gdn.gdn_conv_decode(
@@ -181,17 +202,32 @@ def gdn_core_from_mixed(
     g, beta = gdn.gdn_gates(a, b, p.A_log, p.dt_bias)
     if recurrence == "auto":
         recurrence = "chunked" if seq_len > max(chunk_size // 4, 1) else "loop"
+    track = None
+    if state_at is not None:
+        n = int(state_at)
+        # conv window after token n-1: the last K-1 inputs of [old state | x] up to row n (exact copies)
+        history = torch.cat((conv_state.to(mixed_qkv.dtype), mixed_qkv.transpose(-1, -2)), dim=-1)
+        conv_at = history[..., n : n + conv_state.shape[-1]].to(conv_state.dtype).clone()
+        if recurrence == "chunked" and n % chunk_size and n != seq_len:
+            recurrence = "loop"  # off the chunk grid: per-token states (not reached on SGLang's track grid)
     if recurrence == "chunked":
         res = gdn.gdn_chunked_prefill(
             q, k, v, g, beta, ssm_state,
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
+            state_at=None if state_at is None else [int(state_at)],
         )
+        if state_at is not None:
+            track = (conv_at, res[-1][int(state_at)])
+            res = res[:-1]
     else:
-        res = gdn.gdn_recurrence(
-            q, k, v, g, beta, ssm_state, return_intermediate_states=return_intermediate_states
-        )
+        loop_inter = return_intermediate_states or state_at is not None
+        res = gdn.gdn_recurrence(q, k, v, g, beta, ssm_state, return_intermediate_states=loop_inter)
+        if state_at is not None:
+            track = (conv_at, res[2][:, int(state_at) - 1].clone())
     inter_ssm = res[2] if return_intermediate_states else None
+    if state_at is not None:
+        return res[0], new_conv, res[1], inter_conv, inter_ssm, track
     return res[0], new_conv, res[1], inter_conv, inter_ssm
 
 
@@ -297,6 +333,9 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         self._device_mode = gdn_device.device_mode_enabled()
         if self._device_mode:
             self._hook_pool(mamba_pool)
+            allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+            if allocator is not None:
+                self._hook_allocator(allocator)
         _ACTIVE[0] = self
 
     # -- device-resident states ---------------------------------------------
@@ -310,6 +349,19 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         if self.dev_states is not None and self.dev_states.entries:
             self.dev_states.to_host(layer_id, [s for s in slots if s >= 0],
                                     *self._pool_tensors(layer_id))
+
+    def _materialize_deferred(self) -> None:
+        """A pending deferred delta commit (SPYRE_GDN_TREE_DELTA_DEFER=1) lands before any slot copy reads a state."""
+        if self.dev_states is not None and gdn_delta_deferred():
+            from sglang_spyre_backend import gdn_tree_delta
+
+            if gdn_tree_delta.runner().has_deferred():
+                gdn_tree_delta.runner().materialize(self.dev_states)
+
+    def _drop_dev(self, layer_id: int, slots) -> None:
+        """The host is about to overwrite these pool slots of ``layer_id``: a device entry would shadow it."""
+        if self.dev_states is not None and self.dev_states.entries:
+            self.dev_states.drop(slots, layer_ids={layer_id})
 
     def _flush_slots(self, slots) -> None:
         if self.dev_states is None or not self.dev_states.entries:
@@ -338,9 +390,21 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             setattr(mamba_pool, name, hooked)
 
         def before_copy(src, dst, *a, **k):
-            self._flush_slots(as_list(src))
-            if self.dev_states is not None:
-                self.dev_states.drop(as_list(dst))
+            # radix copy-on-write (a prefix hit seeds the request's slot from the tree node's): where the card
+            # holds src's state, dst shares it (entries are immutable, see DeviceGDNStates.alias) and the host
+            # copy that follows only touches stale pool rows; elsewhere the pool is current and dst's entry goes
+            src, dst = as_list(src), as_list(dst)
+            ds = self.dev_states
+            if ds is None:
+                return
+            self._materialize_deferred()
+            ds.drop(dst)
+            if not cow_on_card():
+                self._flush_slots(src)
+                return
+            for layer_id in sorted({key[0] for key in ds.entries}):
+                for s_, d_ in zip(src, dst):
+                    ds.alias(layer_id, s_, d_)
 
         def before_clear(idx, *a, **k):
             if self.dev_states is not None:
@@ -353,6 +417,36 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         wrap("clear_slots", before_clear)
         wrap("get_cpu_copy", before_read)
         wrap("load_cpu_copy", lambda cpu, idx, *a, **k: before_clear(idx))
+
+    def _hook_allocator(self, allocator) -> None:
+        """A freed slot's card entries go with it: with the radix cache every finished request, track slot and
+        evicted tree node frees slots, and their (conv, hi, lo) entries (~0.8 MB per layer per card) otherwise
+        stay resident until the slot is reallocated and cleared. (A pending deferred delta commit is not
+        materialized here: its slot is stale, SPYRE_GDN_DROP_STALE_DEFERRED's case.)"""
+        if getattr(allocator.free, "_spyre_gdn_hooked", False):
+            return
+        free, clear = allocator.free, allocator.clear
+
+        def forget(slots):
+            ds = self.dev_states
+            if ds is None:
+                return
+            forest = getattr(type(ds), "_spyre_forget_slots", None)
+            if forest is not None:  # DFLASH forest: a free must not launch a held commit shadow (dflash_forest)
+                forest(ds, slots)
+            elif ds.entries:
+                ds.drop({key[1] for key in ds.entries} if slots is None else slots)
+
+        def hooked_free(free_index, *args, **kwargs):
+            forget([int(i) for i in torch.as_tensor(free_index).reshape(-1).tolist()])
+            return free(free_index, *args, **kwargs)
+
+        def hooked_clear(*args, **kwargs):
+            forget(None)
+            return clear(*args, **kwargs)
+
+        hooked_free._spyre_gdn_hooked = True
+        allocator.free, allocator.clear = hooked_free, hooked_clear
 
     def run_gdn_device(
         self,
@@ -387,9 +481,11 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             if self.dev_states is None:
                 self.dev_states = gdn_device.DeviceGDNStates(qkvz.device)
             conv_pool, ssm_pool = self._pool_tensors(p.layer_id)
-            return self.dev_states.decode_batch(
+            y = self.dev_states.decode_batch(
                 p.layer_id, dev_params, step.slots, qkvz, ba, conv_pool, ssm_pool
             )
+            self._track_decode_device(p.layer_id)
+            return y
         if step.num_tokens != 1 or len(step.slots) != 1 or step.slots[0] < 0:
             if not getattr(self, "_logged_dev_fallback", False):
                 self._logged_dev_fallback = True
@@ -402,9 +498,17 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         if self.dev_states is None:
             self.dev_states = gdn_device.DeviceGDNStates(qkvz.device)
         conv_pool, ssm_pool = self._pool_tensors(p.layer_id)
-        return self.dev_states.decode(
+        y = self.dev_states.decode(
             p.layer_id, dev_params, step.slots[0], qkvz, ba, conv_pool, ssm_pool
         )
+        self._track_decode_device(p.layer_id)
+        return y
+
+    def _track_decode_device(self, layer_id: int) -> None:
+        """Mamba radix track after a card decode step: the track slot shares the new card state (no copy)."""
+        for i, dst, _ in self.step.track or ():
+            if not self.dev_states.alias(layer_id, self.step.slots[i], dst):
+                raise RuntimeError(f"Spyre GDN radix track: slot {self.step.slots[i]} has no card state after decode")
 
     def _extend_device(self, p, dev_params, qkvz, ba):
         """SPYRE_GDN_PREFILL_DEVICE=1 (agent-dyn port): a one-request prefill (or chunk) on the card
@@ -423,8 +527,12 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         conv_pool, ssm_pool = self._pool_tensors(p.layer_id)
         fn = (self.dev_states.prefill_chain if gdn_device.prefill_form() == "node"
               else self.dev_states.prefill_chunks)
+        snap = None
+        if step.track:  # mamba radix track: (tokens, track slot) of the one request
+            (_, dst, n), = step.track
+            snap = (n, dst)
         return fn(p.layer_id, dev_params, step.slots[0], qkvz, ba, 0, step.lens[0], step.has_state[0], conv_pool,
-                  ssm_pool)
+                  ssm_pool, snap=snap)
 
     def _verify_device(self, p, dev_params, qkvz, ba):
         if _GDN_DUMP.on:
@@ -494,9 +602,15 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             p.layer_id, dev_params, step.slots[0], qkvz, ba, parents, conv_pool, ssm_pool
         )
 
-    def commit_device_verify(self, state_indices, steps, src_indices=None) -> bool:
+    def commit_device_verify(self, state_indices, steps, src_indices=None, track_indices=None,
+                             track_steps=None) -> bool:
         """SGLang's post-verify commit when the verify ran on the card: the accepted
-        node's card state becomes the slot's committed state. False: nothing pending."""
+        node's card state becomes the slot's committed state. False: nothing pending.
+
+        ``track_indices`` / ``track_steps`` (SGLang's ``mamba_track_indices`` / ``mamba_steps_to_track``, mamba
+        radix tracking): request ``i``'s node ``track_steps[i]`` (``>= 0``: the verify crossed a track boundary)
+        also becomes ``track_indices[i]``'s card state -- an alias for the node path, one more commit-graph
+        launch for the delta form (the same graph and depth bucket as the accepted row's commit)."""
         ds = self.dev_states
         if _GDN_DUMP.on:
             _GDN_DUMP.commit(state_indices, steps)
@@ -504,6 +618,19 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             return False
         slots = [int(x) for x in state_indices.reshape(-1).tolist()]
         steps = [int(x) for x in steps.reshape(-1).tolist()]
+        tslots = tsteps = None
+        if track_indices is not None and track_steps is not None:
+            tslots = [int(x) for x in track_indices.reshape(-1).tolist()][: len(steps)]
+            tsteps = [int(x) for x in track_steps.reshape(-1).tolist()][: len(steps)]
+            if not any(t >= 0 and d >= 0 for t, d in zip(tsteps, tslots)):
+                tslots = tsteps = None
+        if tslots is not None and gdn_delta_deferred():
+            raise NotImplementedError(
+                "Spyre GDN radix track with the deferred delta commit (SPYRE_GDN_TREE_DELTA_DEFER=1): use FOLD=0"
+            )
+        if tslots is not None and os.environ.get("SPYRE_STF_RESIDENT", "0") == "1":
+            # STF-R commits read the accepted path's selectors from the card and ignore the host step
+            raise NotImplementedError("Spyre GDN radix track with SPYRE_STF_RESIDENT=1")
         if gdn_delta_deferred():
             from sglang_spyre_backend import gdn_tree_delta
 
@@ -515,27 +642,28 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
                 return True
         if any(isinstance(v, gdn_device.BatchPending) for v in ds.pending.values()):
             src = None if src_indices is None else [int(x) for x in src_indices.reshape(-1).tolist()]
-            ds.commit_batch(slots, steps, src)
+            ds.commit_batch(slots, steps, src, tslots, tsteps)
             return True
         if src_indices is not None and [int(x) for x in src_indices.reshape(-1).tolist()][:1] != [0]:
             raise NotImplementedError("Spyre GDN device verify: commit from batch row != 0")
         if len(slots) < 1 or len(steps) < 1:
             ds.pending.clear()
             return True
-        ds.commit(slots[0], steps[0])
+        if tslots is not None:
+            ds.commit(slots[0], steps[0], tslots[0], tsteps[0])
+        else:
+            ds.commit(slots[0], steps[0])
         return True
 
     # -- metadata ----------------------------------------------------------
 
     def init_forward_metadata(self, forward_batch):
         super().init_forward_metadata(forward_batch)
-        if self.forward_metadata.has_mamba_track_mask:
-            raise NotImplementedError(
-                "Spyre GDN backend: mamba radix tracking (extra buffer) is not supported."
-            )
         if getattr(forward_batch, "multi_item_delimiter_indices", None) is not None:
             raise NotImplementedError("Spyre GDN backend: multi-item scoring is not supported.")
         self.step = self._build_step(forward_batch)
+        if self.forward_metadata.has_mamba_track_mask:
+            self.step.track = self._build_track(forward_batch, self.step)
         if self.dev_states is not None and self.step.mode != "verify" and gdn_delta_deferred():
             from sglang_spyre_backend import gdn_tree_delta
 
@@ -568,6 +696,49 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         runner._deferred.clear()
         self.dev_states.drop(sorted(pend))
         return True
+
+    def _build_track(self, forward_batch, step: SpyreGDNStep) -> Optional[list]:
+        """The radix track plan of this forward (SGLang's extra_buffer strategy).
+
+        Same contract as SGLang's GDN backend (``_init_track_conv_indices`` / ``_init_track_ssm_indices``,
+        ``_track_mamba_state_decode``): an extend request whose row is in the prefill track mask leaves its state
+        after ``forward_batch.mamba_track_aligned_lens()`` tokens of this extend (SGLang's sole home of that
+        offset, on the ``mamba_cache_chunk_size`` grid) in ``mamba_track_indices[row]``; a decode row in
+        ``mamba_track_mask`` leaves its post-step state there. Verify: the track runs in the post-verify commit
+        (``mamba_steps_to_track``), not in the forward. Idle: nothing.
+        """
+        if step.mode not in ("extend", "decode"):
+            return None
+        dst = getattr(self.forward_metadata, "mamba_track_indices", None)
+        if dst is None:
+            dst = forward_batch.mamba_track_indices
+        if dst is None:
+            return None
+        bs = len(step.slots)
+        dst = [int(x) for x in dst.to("cpu").tolist()[:bs]]
+        out = []
+        if step.mode == "decode":
+            mask = [bool(x) for x in forward_batch.mamba_track_mask.to("cpu").tolist()[:bs]]
+            for i in range(bs):
+                if mask[i] and step.slots[i] >= 0 and dst[i] >= 0:
+                    out.append((i, dst[i], 1))
+            return out or None
+        mask = getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
+        if mask is None:
+            mask = forward_batch.mamba_track_mask.to("cpu").tolist()
+        mask = [bool(x) for x in list(mask)[:bs]]
+        if not any(mask):
+            return None
+        aligned = [int(x) for x in forward_batch.mamba_track_aligned_lens().to("cpu").tolist()[:bs]]
+        for i in range(bs):
+            if not mask[i] or step.slots[i] < 0 or dst[i] < 0:
+                continue
+            if not 0 < aligned[i] <= step.lens[i]:
+                raise ValueError(
+                    f"Spyre GDN radix track: request {i} tracks {aligned[i]} tokens of a {step.lens[i]}-token extend"
+                )
+            out.append((i, dst[i], aligned[i]))
+        return out or None
 
     def init_forward_metadata_out_graph(self, forward_batch, in_capture: bool = False):
         # No graph capture on Spyre: same as the eager path.
@@ -701,10 +872,19 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             else:
                 conv_pool.index_copy_(0, slot_idx, new_conv.to(conv_pool.dtype))
                 ssm_pool.index_copy_(0, slot_idx, new_ssm.to(ssm_pool.dtype))
+                if step.track:
+                    # radix track (SGLang's track_mamba_states_if_needed): the step's state, also in the track slot
+                    self._drop_dev(p.layer_id, [d for _, d, _ in step.track])
+                    for i, dst, _ in step.track:
+                        conv_pool[dst] = conv_pool[step.slots[i]]
+                        ssm_pool[dst] = ssm_pool[step.slots[i]]
             return core
 
         # extend: ragged, one request at a time
-        for slot, start, length, seeded in zip(step.slots, step.starts, step.lens, step.has_state):
+        track = {i: (dst, n) for i, dst, n in (step.track or [])}
+        if track:
+            self._drop_dev(p.layer_id, [d for d, _ in track.values()])
+        for i, (slot, start, length, seeded) in enumerate(zip(step.slots, step.starts, step.lens, step.has_state)):
             if slot < 0 or length == 0:
                 continue
             sl = slice(start, start + length)
@@ -714,13 +894,18 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
             else:
                 conv_state = torch.zeros((1, *conv_pool.shape[1:]), dtype=torch.float32)
                 ssm_state = torch.zeros((1, *ssm_pool.shape[1:]), dtype=torch.float32)
-            out, new_conv, new_ssm, _, _ = gdn_core_from_mixed(
+            res = gdn_core_from_mixed(
                 x[sl].unsqueeze(0), b[sl].unsqueeze(0), a[sl].unsqueeze(0),
-                conv_state, ssm_state, p,
+                conv_state, ssm_state, p, state_at=track[i][1] if i in track else None,
             )
+            out, new_conv, new_ssm = res[:3]
             core[sl] = out[0]
             conv_pool[slot] = new_conv[0].to(conv_pool.dtype)
             ssm_pool[slot] = new_ssm[0].to(ssm_pool.dtype)
+            if i in track:  # radix track: the state at the tracked boundary
+                dst = track[i][0]
+                conv_pool[dst] = res[5][0][0].to(conv_pool.dtype)
+                ssm_pool[dst] = res[5][1][0].to(ssm_pool.dtype)
         return core
 
     @staticmethod
@@ -780,6 +965,39 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
 
     def forward_extend(self, layer, forward_batch, mixed_qkv, a, b, **kwargs):
         return self._forward(layer, mixed_qkv, a, b)
+
+
+def _install_unpinned_track_mask() -> None:
+    """``ScheduleBatch.prepare_for_decode`` stages the radix track mask with ``pin_memory()``: under torch_spyre
+    that starts the runtime on card 0 whatever the process's own card (a card-free test tried /dev/vfio/123 held
+    by another job, 2026-12-15). The platform has no pinned memory (``is_pin_memory_available() -> False``), so
+    the call runs with ``Tensor.pin_memory`` as the identity on host tensors."""
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    original = ScheduleBatch.prepare_for_decode
+    if getattr(original, "_spyre_unpinned", False):
+        return
+
+    def _no_pin(t, *a, **k):
+        return t
+
+    def prepare_for_decode(self, *args, **kwargs):
+        pin = torch.Tensor.pin_memory
+        torch.Tensor.pin_memory = _no_pin
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            torch.Tensor.pin_memory = pin
+
+    prepare_for_decode._spyre_unpinned = True
+    prepare_for_decode._spyre_original = original
+    ScheduleBatch.prepare_for_decode = prepare_for_decode
+
+
+def cow_on_card() -> bool:
+    """``SPYRE_GDN_COW_ON_CARD`` (default 1): a radix copy-on-write of a slot whose state is on the card shares the
+    card entry (no transfer); ``0``: write it back to the pool first and copy on the host (the pre-radix hook)."""
+    return os.environ.get("SPYRE_GDN_COW_ON_CARD", "1") != "0"
 
 
 def gdn_delta_deferred() -> bool:
@@ -900,11 +1118,12 @@ def install() -> None:
             steps = args[0] if args else kwargs["last_correct_step_indices"]
             track = args[1] if len(args) > 1 else kwargs.get("mamba_track_indices")
             src = kwargs.get("src_indices_raw", args[3] if len(args) > 3 else None)
+            track_steps = args[2] if len(args) > 2 else kwargs.get("mamba_steps_to_track")
             if backend.dev_states.pending:
-                if track is not None:
-                    raise NotImplementedError("Spyre GDN device verify: mamba track commit")
-                backend.commit_device_verify(state_indices_tensor, steps, src)
+                backend.commit_device_verify(state_indices_tensor, steps, src, track, track_steps)
                 return None
+            if track is not None:  # host verify: the scatter below writes the track slots on the host
+                backend.dev_states.drop([int(x) for x in track.reshape(-1).tolist() if int(x) >= 0])
         if mamba_caches.temporal.is_cuda:
             return original(mamba_caches, state_indices_tensor, *args, **kwargs)
         return scatter_mamba_states_after_mtp_verify_torch(
@@ -913,6 +1132,7 @@ def install() -> None:
 
     scatter._spyre_original = original
     hybrid_mod.scatter_mamba_states_after_mtp_verify = scatter
+    _install_unpinned_track_mask()
     _INSTALLED = True
     logger.info("Spyre: GDN linear attention runs on the host (SpyreGDNAttnBackend).")
 

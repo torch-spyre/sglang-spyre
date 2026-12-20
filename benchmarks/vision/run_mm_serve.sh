@@ -16,7 +16,7 @@ else DEF_SGLPY=/home/galbloch/sgl-tp/sgl-venv/bin/python; DEF_VLLM=$SI/.venv/bin
 SGLPY=${SGLPY:-$DEF_SGLPY}; VLLM=${VLLM:-$DEF_VLLM}
 M=${MODEL:-google/gemma-4-26B-A4B-it}; PORT=$((31000 + RANDOM % 1000)); OUT=$W/results/serve-$LEG-tp$TP-$TAG
 mkdir -p $OUT
-[ -e /home/galbloch/sgl-tp/QUIET_PF3 ] && [ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ] && { for i in $(seq 240); do [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || break; sleep 30; done; }
+[ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ] && { for i in $(seq 240); do [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || [ -e /home/galbloch/sgl-tp/QUIET_PF2 ] || break; sleep 30; done; }  # QUIET_PF3/QUIET_PF2: timing on the same node
 ncards=$(echo $CARDS | tr ',' '\n' | grep -c .); [ "$ncards" = "$TP" ] || { echo "CARDS must name $TP cards"; exit 2; }
 export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/home/galbloch/ DTLOG_LEVEL=info
 export SPYRE_DEVICES=$CARDS SPYRE_REQUIRE_PINNED_CARDS=1 AIU_WORLD_SIZE=$TP
@@ -25,8 +25,10 @@ unset SPYRE_KERNEL_CACHE
 export VLLM_CACHE_ROOT=/tmp/fin-vision-vllm-$LEG
 [ "$LEG" = vllm ] && export TORCHINDUCTOR_CACHE_DIR=/tmp/fin-vision-ind-vllm
 if [ "$LEG" = sglang ]; then
+  # Prefix cache ON by default, as vLLM/spyre-inference (prefix caching on); RADIX=0 = the old --disable-radix-cache.
+  [ "${RADIX:-1}" = 1 ] && RADIX_FLAG="" || RADIX_FLAG="--disable-radix-cache"
   export TORCH_DEVICE_BACKEND_AUTOLOAD=0 SGLANG_SPYRE_VISION=1 PYTHONPATH=$SRC:$PYTHONPATH
-  SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 32768 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 --disable-radix-cache --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level warning --skip-server-warmup ${EXTRA_SERVER:-}"
+  SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 32768 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 $RADIX_FLAG --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level warning --skip-server-warmup ${EXTRA_SERVER:-}"
 else
   SERVER="$VLLM serve $M --load-format auto --tensor-parallel-size $TP --max-model-len 32768 --host 127.0.0.1 --port $PORT"
 fi
