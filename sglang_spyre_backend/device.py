@@ -8,6 +8,8 @@ import torch
 
 from sglang.srt.platforms.device_mixin import DeviceMixin, PlatformEnum
 
+from sglang_spyre_backend import card_memory
+
 # libspyre_comms reads these at dlopen, so each TP rank's process must inherit its
 # own values at spawn (spyre-inference's TorchSpyreWorker.init_device sets them the
 # same way, spyre_worker.py:168-171).
@@ -40,10 +42,9 @@ def comms_env_for_rank(rank: int, world_size: int) -> Iterator[None]:
             else:
                 os.environ[k] = v
 
-# Off-chip memory per Spyre chip (128 GB on 1.0, 96 GB per chip on 1.5).
-# We report the 1.5 single-chip value as a conservative default; the
-# allocator will discover available memory at runtime via the Spyre C runtime.
-_SPYRE_TOTAL_MEMORY_BYTES = 96 * (1 << 30)
+# Off-chip memory per Spyre chip (96 GB per chip on 1.5): what the memory hooks report where the card is not
+# open (the parent process). A worker reports its card's own numbers (card_memory.py).
+_SPYRE_TOTAL_MEMORY_BYTES = card_memory.NOMINAL_TOTAL_BYTES
 
 
 class SpyreDeviceMixin(DeviceMixin):
@@ -58,12 +59,16 @@ class SpyreDeviceMixin(DeviceMixin):
     # ------------------------------------------------------------------
 
     def get_device_total_memory(self, device_id: int = 0) -> int:
-        """Return total off-chip memory in bytes."""
-        return _SPYRE_TOTAL_MEMORY_BYTES
+        """The card's total memory in a worker (``torch.accelerator.get_memory_info``); the nominal 96 GiB in the
+        parent, which never opens the card. SGLang sizes an out-of-tree device's KV pool as this minus
+        :meth:`get_current_memory_usage` (``utils/common.py`` ``get_available_gpu_memory``)."""
+        info = card_memory.card_memory_info()
+        return info[1] if info is not None else _SPYRE_TOTAL_MEMORY_BYTES
 
     def get_current_memory_usage(self, device: Optional[torch.device] = None) -> float:
-        """Return current peak memory usage in bytes (best effort)."""
-        return 0.0
+        """Bytes in use on the card (total minus free) in a worker; 0 in the parent."""
+        info = card_memory.card_memory_info()
+        return float(info[1] - info[0]) if info is not None else 0.0
 
     # ------------------------------------------------------------------
     # [Planned] overrides — base DeviceMixin currently raises NotImplementedError
