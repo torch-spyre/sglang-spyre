@@ -45,7 +45,7 @@ import sglang as sgl
 
 engine = sgl.Engine(
     model_path="ibm-granite/granite-3.3-8b-instruct",
-    device="cpu",
+    device="spyre",
     attention_backend="spyre_paged",
     dtype="float16",
     page_size=128,
@@ -63,8 +63,57 @@ print(result["text"])
 engine.shutdown()
 ```
 
-Set `SGLANG_FORCE_DEVICE_SPYRE=1` to place supported model-body operations on
-Spyre while SGLang keeps host-side scheduling tensors on CPU.
+`device="spyre"` runs the model body and keeps the KV cache on the Spyre card.
+SGLang's scheduling and index tensors stay on the host, so SGLang itself runs
+its CPU device path and the server reports `device: cpu`. The older form,
+`device="cpu"` with `SGLANG_FORCE_DEVICE_SPYRE=1`, still works but is
+deprecated and logs a warning.
+
+To serve over HTTP, start the plugin's launcher with the same flag:
+
+```bash
+python -m sglang_spyre_backend.launch_server \
+    --model-path ibm-granite/granite-3.3-8b-instruct --device spyre \
+    --dtype float16 --page-size 128 --context-length 2048 \
+    --chunked-prefill-size 512 --max-running-requests 1 --disable-cuda-graph
+```
+
+It takes SGLang's usual server arguments and defaults to the `spyre_paged`
+attention backend. The stock `python -m sglang.launch_server` rejects
+`--attention-backend spyre_paged`, because it checks the name before the Spyre
+platform registers it.
+
+### KV cache memory
+
+The backend sizes the KV cache from the card once the weights are loaded. It
+takes `mem_fraction_static` of the card's memory, subtracts what the weights
+and anything else already use and a small reserve for staging buffers, and
+packs pages so that none crosses one of the card's 16 GiB memory regions. The
+KV cache then lives only on the card; no host copy is kept. The startup log
+gives the result. For Granite 3.3 8B on one card, with 32 running requests and
+a 4,096-token context:
+
+```
+Spyre KV budget: 3,583 pages = 458,496 tokens (69.98 GiB, 20.00 MiB/page, 40 layers), limited by the budget: budget 3,583 pages, regions 3,854 pages. Card 80.30 GiB free of 96.00 GiB after load, mem_fraction_static=0.896, staging 321 MiB.
+```
+
+- To use less of the card, lower `mem_fraction_static`.
+- `max_total_tokens` caps the cache. A value above what the card holds is
+  lowered to the budget, with a warning.
+- If the card has no room for the cache, the engine stops at startup with an
+  error that gives the free memory, the fraction and the most tokens that fit.
+- SGLang also limits the cache by host memory. When the host is busy the cache
+  can come out smaller than the budget, and SGLang logs that the budget is
+  larger than its profiled value.
+- The card total in the log is what the Spyre runtime reports: 96 GiB with
+  SDK 2.0 and 80 GiB with SDK 2.1.
+- The budget covers models whose attention layers all run `spyre_paged`.
+  Layers may differ in shape, as Gemma-4's sliding-window and full-attention
+  layers do. Other models keep SGLang's own sizing, so set `max_total_tokens`
+  for them as before: hybrid linear-attention and MLA models, models on
+  SGLang's hybrid sliding-window pool, and a draft model with its own
+  attention backend (the log says why), and embedding, reranking and
+  HF-adapter models.
 
 ## Supported models
 

@@ -103,6 +103,11 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
     def apply_server_args_defaults(self, server_args) -> None:
         """Apply Spyre-specific defaults after ServerArgs parsing."""
+        # device="spyre": the body and the KV cache on the card, SGLang's index tensors on the host (device_mode).
+        from sglang_spyre_backend import device_mode
+
+        device_mode.apply_device_default(server_args)
+
         # Disable CUDA graph — Spyre uses eager execution
         if not server_args.disable_cuda_graph:
             server_args.disable_cuda_graph = True
