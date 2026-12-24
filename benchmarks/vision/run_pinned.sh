@@ -16,8 +16,9 @@ want=$(for c in ${CARDS//,/ }; do v=AIU_WORLD_RANK_$c; echo ${!v}; done | sort -
 sysfs() { for c in 0 1 2 3; do v=AIU_WORLD_RANK_$c; echo -n "${!v}=$(cat /sys/bus/pci/devices/${!v}/enable) "; done; }
 # pf shares a node with perf's pf3: wait out a QUIET window (PLAN.md) before starting anything.
 if [ "${HOSTNAME:-}" = galbloch-spyre-dev-pf ]; then
-  for i in $(seq ${QUIET_WAIT_POLLS:-240}); do [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || break; [ $i = 1 ] && echo "QUIET_PF3 set: waiting"; sleep 30; done
-  [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] && { echo "QUIET_PF3 still set: not starting"; exit 8; }
+  q() { [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || [ -e /home/galbloch/sgl-tp/QUIET_PF2 ]; }  # pf2/pf3 timing on the same node
+  for i in $(seq ${QUIET_WAIT_POLLS:-240}); do q || break; [ $i = 1 ] && echo "QUIET_PF3/QUIET_PF2 set: waiting"; sleep 30; done
+  q && { echo "QUIET_PF3/QUIET_PF2 still set: not starting"; exit 8; }
 fi
 avail=$(free -g | awk '/Mem:/{print $7}'); [ "$avail" -ge 300 ] || { echo "LOW HOST MEMORY ($avail GB)"; exit 4; }
 fd=10; for c in $(echo ${CARDS//,/ } | tr ' ' '\n' | sort -n); do eval "exec $fd>/tmp/spyre-card$c.lock"; flock -n $fd || { echo "card$c lock busy"; exit 3; }; fd=$((fd+1)); done

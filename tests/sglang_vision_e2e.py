@@ -5,7 +5,8 @@ image: SGLang text, first-STEPS top-1 agreement and logprob match against the HF
 reference (upstream Spyre semantics) and the HF default "bidir" reference.
 
 usage: python sglang_vision_e2e.py <model> <ref_dir> <out.json> <img> [<img> ...]
-env:   E2E_TP (default 2), E2E_CTX (4096), E2E_MAX_NEW (48), E2E_STEPS (16)
+env:   E2E_TP (default 2), E2E_CTX (4096), E2E_MAX_NEW (48), E2E_STEPS (16),
+       E2E_RADIX (0: --disable-radix-cache, as before; 1: prefix cache on, rep 1 then repeats rep 0)
 """
 
 import json
@@ -52,7 +53,7 @@ def main():
     engine = sgl.Engine(
         model_path=model, device="cpu", attention_backend="spyre_paged", dtype="float16", page_size=128,
         context_length=CTX, max_total_tokens=2 * CTX, max_running_requests=1, chunked_prefill_size=512,
-        disable_radix_cache=True, disable_cuda_graph=True, tp_size=TP, log_level="warning",
+        disable_radix_cache=os.environ.get("E2E_RADIX", "0") != "1", disable_cuda_graph=True, tp_size=TP, log_level="warning",
         port=int(os.environ.get("E2E_PORT", "30000")),  # distinct per concurrent engine on one pod
     )
     print(f"engine up {time.time()-t0:.0f}s", flush=True)
@@ -77,7 +78,7 @@ def main():
             meta = out["meta_info"]
             gen_ids = [t[1] for t in meta["output_token_logprobs"]]
             tops = meta["output_top_logprobs"]
-            rec = dict(image=os.path.basename(img), rep=rep, text=out["text"], seconds=dt,
+            rec = dict(image=os.path.basename(img), rep=rep, text=out["text"], seconds=dt, cached_tokens=meta.get("cached_tokens"),
                        prompt_tokens=meta.get("prompt_tokens"), ids=gen_ids,
                    prompt_ids=[t[1] for t in meta.get("input_token_logprobs") or []] if rep == 0 else None)
             for mode in ("causal", "bidir"):
