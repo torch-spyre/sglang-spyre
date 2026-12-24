@@ -30,6 +30,7 @@ revision=$(git -c safe.directory="$baked" -C "$baked" rev-parse --verify HEAD)
 {
     echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
     echo "runner=$RUNNER_NAME image=image_torch_spyre torch-spyre=$revision"
+    echo "hf-adapters=$HF_SCANNER_REVISION"
     date -u
     uv --version
     sha256sum uv.lock
@@ -49,10 +50,17 @@ uv lock --check --python 3.12
 # Text-only serving does not use video. The torchcodec wheel loads an image
 # library absent on PF runners at import; SGLang supports it being uninstalled.
 uv sync --locked --python 3.12 --extra hf-adapters --link-mode copy \
-    --no-install-package torch-spyre --no-install-package torchcodec
+    --no-install-package torch-spyre --no-install-package torchcodec \
+    --no-install-package hf-adapters-spyre
+# Let the scanned revision bring its required Transformers version. Keep
+# the CPU torch build used by the image's torch-spyre extension.
+echo 'torch==2.14.1+cpu' > "$RUNNER_TEMP/build-constraints.txt"
+uv pip install --python .venv/bin/python --constraint "$RUNNER_TEMP/build-constraints.txt" \
+    "git+https://github.com/torch-spyre/hf-adapters.git@$HF_SCANNER_REVISION"
+# Import the registry before building torch-spyre or scheduling any models.
+.venv/bin/python -c 'import hf_adapters._adapter_registry'
 # The baked source belongs to the image builder. Let uv fetch this SHA into
 # runner-owned storage so the build never has to modify that checkout.
-echo 'torch==2.14.1+cpu' > "$RUNNER_TEMP/build-constraints.txt"
 USE_SPYRE_PROFILER=0 uv pip install --python .venv/bin/python --no-deps \
     --build-constraints "$RUNNER_TEMP/build-constraints.txt" \
     "git+https://github.com/torch-spyre/torch-spyre.git@$revision"

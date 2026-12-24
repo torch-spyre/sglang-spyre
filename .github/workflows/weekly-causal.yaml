@@ -34,21 +34,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
+      hf_revision: ${{ steps.adapters.outputs.commit }}
       matrix_x1: ${{ steps.plan.outputs.matrix_x1 }}
       matrix_x2: ${{ steps.plan.outputs.matrix_x2 }}
       matrix_x4: ${{ steps.plan.outputs.matrix_x4 }}
     env:
-      HF_SCANNER_REVISION: e65f089a4a418167d35b0d80b68ed224c06304d7
       HF_CATALOG_MAX_WORKERS: "2"
     steps:
       - &checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: adapters
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: torch-spyre/hf-adapters
-          ref: ${{ env.HF_SCANNER_REVISION }}
+          ref: main
           path: hf-scan
           persist-credentials: false
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -57,6 +58,7 @@ jobs:
       - name: Discover and batch supported causal checkpoints
         id: plan
         env:
+          HF_SCANNER_REVISION: ${{ steps.adapters.outputs.commit }}
           HF_HOME: ${{ runner.temp }}/catalog-hf
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PYTHONPATH: ${{ github.workspace }}/hf-scan
@@ -86,6 +88,7 @@ jobs:
     runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
     timeout-minutes: 240
     env: &coverage-env
+      HF_SCANNER_REVISION: ${{ needs.generate-matrix.outputs.hf_revision }}
       MODEL_LIST_FILE: ${{ github.workspace }}/shards/${{ matrix.batch }}.json
       RESULTS: ${{ github.workspace }}/weekly-results
     steps: &coverage-steps

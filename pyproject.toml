@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 dependencies = [
     # The stack the Spyre pods run (sgl-venv, 2026-12): SGLang 0.5.23 on
     # spyre-inference's torch 2.14.1 pin. SGLang pins transformers 5.19 and
-    # spyre-inference caps it <5.17; this backend runs transformers 5.23.0
+    # spyre-inference caps it <5.17; this backend runs transformers 5.26.0
     # (override below). SGLang itself is installed --no-deps on the pods
     # because of its CUDA-side torch pins.
     "sglang==0.5.23",
@@ -51,11 +51,11 @@ include = ["sglang_spyre_backend*", "sglang_oot_patches*"]
 [tool.uv]
 prerelease = "allow"
 override-dependencies = [
-    # transformers 5.23.0 (Qwen3.5 / Gemma-4 / vision configs need > 5.19;
-    # SGLang 0.5.23 pins 5.19.0, spyre-inference caps <5.17).
-    "transformers==5.23.0",
-    # The tokenizers build the pods run with transformers 5.23.0.
-    "tokenizers==0.23.2",
+    # HF adapters imports Qwen4MoeConfig at registry load time. Use its
+    # Transformers and kernels versions over SGLang 0.5.23's 5.19 / 0.14.
+    "transformers==5.26.0",
+    "kernels>=0.19.1,<0.20",
+    "tokenizers==0.23.3",
     # Spyre does not use the audio path; its binary wheel is not available in
     # the runtime image.
     "torchaudio; sys_platform == 'never'",
@@ -73,7 +73,7 @@ USE_SPYRE_PROFILER = "0"
 SPYRE_RPM_BUNDLE = "main_snap_2026_11_11_09"
 
 [tool.uv.sources]
-hf-adapters-spyre = { git = "https://github.com/torch-spyre/hf-adapters", rev = "bbf14b723df3c4b76002d00acd09b4d25b025eb5" }
+hf-adapters-spyre = { git = "https://github.com/torch-spyre/hf-adapters", branch = "main" }
 torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "cab4721d4a3ff111338cc3edce0d495edb979012" }
 torch = [{ index = "pytorch-cpu" }]
 triton = [
