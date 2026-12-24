@@ -76,7 +76,16 @@ def validate_config(args, model_config=None) -> None:
             "hf_adapters requires a power-of-two page_size divisible by 64"
         )
     if model_config is not None:
-        cfg = model_config.hf_config
+        outer = model_config.hf_config
+        cfg = model_config.hf_text_config
+        # SGLang still sees a nested config even with enable_multimodal=False.
+        nested_decoder = (
+            not embedding
+            and getattr(outer, "text_config", None) is cfg
+            and getattr(cfg, "is_causal", True)
+            and not getattr(cfg, "use_bidirectional_attention", False)
+            and not getattr(cfg, "is_encoder_decoder", False)
+        )
         if any(
             getattr(cfg, name, 0) or 0
             for name in (
@@ -90,8 +99,8 @@ def validate_config(args, model_config=None) -> None:
         if (
             model_config.is_generation == embedding
             or model_config.is_multimodal
-            or cfg is not model_config.hf_text_config
-            or getattr(cfg, "is_encoder_decoder", False)
+            or (outer is not cfg and not nested_decoder)
+            or getattr(outer, "is_encoder_decoder", False)
             or getattr(model_config, "is_hybrid", False)
             or getattr(model_config, "is_mla", False)
             or getattr(model_config, "quantization", None)
@@ -115,7 +124,8 @@ def prepare_execution(
             "install the integration checkout in the SGLang worker environment"
         ) from exc
 
-    cfg = model.config
+    outer = model.config
+    cfg = getattr(outer, "text_config", outer)
     dimensions = (
         cfg.num_hidden_layers,
         cfg.num_attention_heads,
@@ -124,12 +134,17 @@ def prepare_execution(
         cfg.vocab_size,
     )
     prepared = prepare_adapter_execution(model, max_model_len=max_model_len, task=task)
-    if model.config is not cfg or dimensions != (
-        cfg.num_hidden_layers,
-        cfg.num_attention_heads,
-        getattr(cfg, "num_key_value_heads", cfg.num_attention_heads),
-        cfg.hidden_size,
-        cfg.vocab_size,
+    if (
+        model.config is not outer
+        or getattr(outer, "text_config", outer) is not cfg
+        or dimensions
+        != (
+            cfg.num_hidden_layers,
+            cfg.num_attention_heads,
+            getattr(cfg, "num_key_value_heads", cfg.num_attention_heads),
+            cfg.hidden_size,
+            cfg.vocab_size,
+        )
     ):
         raise ValueError(
             "Adapter preparation changed model dimensions or config identity"

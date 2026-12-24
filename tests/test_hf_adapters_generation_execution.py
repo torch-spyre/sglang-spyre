@@ -150,12 +150,16 @@ GENERATION_FAMILIES = (
 )
 
 
+COMPOSITE_FAMILIES = ("mistral3", "granite4_vision")
+CAUSAL_FAMILIES = GENERATION_FAMILIES + COMPOSITE_FAMILIES
+
+
 def make_model(family, *, tie_word_embeddings=True):
     from transformers import AutoConfig, AutoModelForCausalLM
 
     width = {"phi3": 96, "olmo2": 128}.get(family, 64)
     extra = {}
-    if family == "granite":
+    if family in ("granite", "granite4_vision"):
         extra.update(
             embedding_multiplier=1.7,
             residual_multiplier=0.7,
@@ -173,7 +177,7 @@ def make_model(family, *, tie_word_embeddings=True):
     if family not in ("gpt2", "gpt_neo", "gpt_neox", "opt"):
         extra["num_key_value_heads"] = 1
     config = AutoConfig.for_model(
-        family,
+        {"mistral3": "mistral", "granite4_vision": "granite"}.get(family, family),
         hidden_size=width * 2,
         intermediate_size=256,
         n_inner=256,
@@ -193,6 +197,30 @@ def make_model(family, *, tie_word_embeddings=True):
         **extra,
     )
     torch.random.default_generator.manual_seed(17)
+    if family in COMPOSITE_FAMILIES:
+        from transformers import AutoModelForImageTextToText
+
+        vision_type = "pixtral" if family == "mistral3" else "siglip_vision_model"
+        options = {}
+        if family == "granite4_vision":
+            options.update(downsample_rate="1/2", deepstack_layer_map=[[0, 1]])
+        config = AutoConfig.for_model(
+            family,
+            text_config=config.to_dict(),
+            tie_word_embeddings=tie_word_embeddings,
+            vision_config={
+                "model_type": vision_type,
+                "hidden_size": 64,
+                "intermediate_size": 144,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "image_size": 32,
+                "patch_size": 16,
+            },
+            image_token_index=128,
+            **options,
+        )
+        return AutoModelForImageTextToText.from_config(config).eval().requires_grad_(False)
     return AutoModelForCausalLM.from_config(config).eval().requires_grad_(False)
 
 
@@ -215,7 +243,7 @@ def bind_reference(prepared):
     return backend
 
 
-@pytest.mark.parametrize("family", GENERATION_FAMILIES)
+@pytest.mark.parametrize("family", CAUSAL_FAMILIES)
 @pytest.mark.parametrize("compiled", [False, True])
 @torch.no_grad()
 def test_packed_prefill_and_reordered_cache_continuation(
@@ -227,7 +255,9 @@ def test_packed_prefill_and_reordered_cache_continuation(
     sequences = [torch.tensor([[3, 7, 11, 13, 19]]), torch.tensor([[5, 9, 12, 15]])]
     expected = [model(ids).logits[0] for ids in sequences]
     candidate = copy.deepcopy(model)
-    backbone = get_backbone(candidate)
+    backbone = (
+        candidate.model if family in COMPOSITE_FAMILIES else get_backbone(candidate)
+    )
     prepared = prepare_execution(backbone, max_model_len=64)
     backend = bind_reference(prepared)
     graphs = []
