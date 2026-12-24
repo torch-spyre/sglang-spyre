@@ -76,7 +76,13 @@ def snapshot_for(case, *, cache_dir=None, local_only=False):
     # config and weights. Check for tokenizer data, not just tokenizer_config.
     tokenizer = any(
         path.is_file()
-        for pattern in ("tokenizer.json", "*.model", "vocab.txt", "*.tiktoken")
+        for pattern in (
+            "tokenizer.json",
+            "tekken.json",
+            "*.model",
+            "vocab.txt",
+            "*.tiktoken",
+        )
         for path in snapshot.glob(pattern)
     )
     if not tokenizer and not all(

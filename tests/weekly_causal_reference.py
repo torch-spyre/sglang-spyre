@@ -29,14 +29,25 @@ def compare(logits, prompt_length, generated):
 
 def main(report_path, output_path):
     import torch
-    from transformers import AutoModelForCausalLM
+    from transformers import (
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+    )
 
     report = json.loads(report_path.read_text())
     phases = serving_sequences(report)
     if len(report["input_ids"]) != 2:
         raise ValueError("Expected two input prompts")
-    model = AutoModelForCausalLM.from_pretrained(
+    config = AutoConfig.from_pretrained(report["model"], local_files_only=True)
+    loader = (
+        AutoModelForImageTextToText
+        if getattr(config, "vision_config", None) is not None
+        else AutoModelForCausalLM
+    )
+    model = loader.from_pretrained(
         report["model"],
+        config=config,
         dtype=torch.float32,
         attn_implementation="eager",
         local_files_only=True,
@@ -52,7 +63,7 @@ def main(report_path, output_path):
                 key = tuple(tokens)
                 if key not in cache:
                     ids = torch.tensor([prompt + tokens])
-                    logits = model(ids, use_cache=False).logits
+                    logits = model(input_ids=ids, use_cache=False).logits
                     cache[key] = compare(logits, len(prompt), tokens)
                     del logits
                 comparisons[name].append(cache[key])

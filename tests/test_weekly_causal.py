@@ -15,7 +15,8 @@ from weekly_causal_report import collect
 from weekly_causal_report import main as report_main
 
 
-def test_reuse_only_complete_pinned_snapshots(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tokenizer", ["tokenizer.json", "tekken.json"])
+def test_reuse_only_complete_pinned_snapshots(tmp_path, monkeypatch, tokenizer):
     hub = pytest.importorskip("huggingface_hub")
     case = {"model": "org/model", "family": "opt", "revision": "a" * 40}
     shared = tmp_path / "hub"
@@ -28,7 +29,7 @@ def test_reuse_only_complete_pinned_snapshots(tmp_path, monkeypatch):
         {"weight_map": {"a": "part1.safetensors", "b": "part2.safetensors"}},
     )
     (snapshot / "part1.safetensors").touch()
-    (snapshot / "tokenizer.json").touch()
+    (snapshot / tokenizer).touch()
     offline_lookup = hub.snapshot_download
     downloads = []
 
@@ -70,24 +71,16 @@ def test_read_only_cache_miss_uses_temporary_storage(tmp_path, monkeypatch):
     assert scan.resolve_snapshot({}) == ("fallback", "temporary")
 
 
+@pytest.mark.parametrize("family", ["opt", "granite4_vision"])
 def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, family
 ):
     torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers")
+    from test_hf_adapters_generation_execution import make_model
     from weekly_causal_reference import main
 
-    torch.manual_seed(42)
-    model = transformers.OPTForCausalLM(
-        transformers.OPTConfig(
-            vocab_size=32,
-            hidden_size=16,
-            word_embed_proj_dim=16,
-            num_attention_heads=2,
-            num_hidden_layers=1,
-            ffn_dim=32,
-        )
-    ).eval()
+    model = make_model(family)
     model.save_pretrained(tmp_path)
     prompt = [2, 6, 7]
 
@@ -142,7 +135,7 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
 
     monkeypatch.setattr(scan, "run_stage", stage)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
-    case = {"model": "tiny-opt", "revision": "a" * 40}
+    case = {"model": f"tiny-{family}", "revision": "a" * 40}
     plan = tmp_path / "causal-catalog"
     plan.mkdir()
     scan.write_json(
@@ -174,8 +167,8 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     assert divergence["cpu_rank"] == 1
     assert divergence["logit_gap"] == 0
     markdown = (tmp_path / "summary.md").read_text()
-    assert "tiny-opt | individual | 2 | 4" in markdown
-    assert "tiny-opt | batched | 31/32 | 2 | 4" in markdown
+    assert f"tiny-{family} | individual | 2 | 4" in markdown
+    assert f"tiny-{family} | batched | 31/32 | 2 | 4" in markdown
 
 
 @pytest.mark.parametrize("values", [[0.0] * 15, [0.0] * 15 + [float("nan")]])
@@ -286,6 +279,41 @@ time.sleep(60)
     with pytest.raises(subprocess.TimeoutExpired):
         scan.run_stage(["-c", launcher], log, time.monotonic() + 1, os.environ.copy())
     assert not scan.group_alive(int(log.read_text()))
+
+
+def test_catalog_checks_outer_adapter_and_nested_decoder(monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("hf_adapters")
+    pytest.importorskip("utils.hf_model_catalog")
+    from hf_adapters import hf_mistral3
+
+    config = transformers.Mistral3Config()
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *a, **kw: config
+    )
+    info = SimpleNamespace(
+        gated=False,
+        sha="a" * 40,
+        siblings=[SimpleNamespace(rfilename="model.safetensors")],
+    )
+    api = SimpleNamespace(token=False, model_info=lambda *a, **kw: info)
+    row = {
+        "model_id": "org/model",
+        "config_class": "Mistral3Config",
+        "parameters": 1,
+        "curated": False,
+    }
+
+    monkeypatch.setattr(
+        hf_mistral3, "_supports_external_execution", False, raising=False
+    )
+    assert catalog.resolve(row, api)[1] == "no_external_execution"
+    monkeypatch.setattr(hf_mistral3, "_supports_external_execution", True)
+    case, reason = catalog.resolve(row, api)
+    assert reason is None
+    assert case["multimodal"] and case["adapter"] == hf_mistral3.__name__
+    config.text_config.rope_parameters = {"rope_type": "yarn"}
+    assert catalog.resolve(row, api)[1] == "unsupported_rope"
 
 
 def test_serving_support_depends_on_checkpoint_config():

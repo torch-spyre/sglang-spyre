@@ -20,14 +20,16 @@ TIERS = ("x1", "x2", "x4")
 
 def unsupported_reason(config, adapter):
     """Config-only gates from prepare_adapter_execution, before loading weights."""
+    if not getattr(adapter, "_supports_external_execution", False):
+        return "no_external_execution"
+    if getattr(config, "is_encoder_decoder", False):
+        return "encoder_decoder"
     if (
         getattr(adapter, "_is_encoder_only", False)
         or not getattr(config, "is_causal", True)
         or getattr(config, "use_bidirectional_attention", False)
     ):
         return "not_causal"
-    if not getattr(adapter, "_supports_external_execution", False):
-        return "no_external_execution"
     if getattr(config, "attn_logit_softcapping", None) is not None:
         return "attention_softcapping"
     rope = getattr(config, "rope_parameters", None) or {}
@@ -58,7 +60,7 @@ def unsupported_reason(config, adapter):
 def resolve(row, api):
     """Resolve one Hub commit on CPU. Never download weights during planning."""
     from hf_adapters._adapter_registry import resolve_adapter_for_config
-    from hf_adapters.hf_common import SpyreNoAdapterError
+    from hf_adapters.hf_common import SpyreNoAdapterError, text_config
     from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
     from transformers import AutoConfig
     from utils.hf_model_catalog import has_loadable_weights, retry_hub_call
@@ -97,22 +99,25 @@ def resolve(row, api):
     except RepositoryNotFoundError:
         return None, "unavailable"
 
-    if getattr(config, "quantization_config", None):
-        return None, "quantized"
-    if getattr(config, "vision_config", None) is not None:
-        return None, "multimodal"
-    if config.is_encoder_decoder:
-        return None, "encoder_decoder"
-    try:
-        adapter = resolve_adapter_for_config(config, checkpoint=model)
-    except SpyreNoAdapterError:
-        return None, "no_adapter"
-    if reason := unsupported_reason(config, adapter):
-        return None, reason
-    return {
+    case = {
         "model": model,
         "family": config.model_type,
         "revision": info.sha,
+        "multimodal": getattr(config, "vision_config", None) is not None,
+    }
+    if getattr(config, "quantization_config", None):
+        return case, "quantized"
+    if config.is_encoder_decoder:
+        return case, "encoder_decoder"
+    # The outer adapter must opt in to serving the full checkpoint. Only
+    # decoder constraints (RoPE, attention, etc.) belong to the text config.
+    try:
+        adapter = resolve_adapter_for_config(config, checkpoint=model)
+    except SpyreNoAdapterError:
+        return case, "no_adapter"
+    if reason := unsupported_reason(text_config(config), adapter):
+        return case, reason
+    return case | {
         "adapter": adapter.__name__,
         "parameters": row["parameters"],
         "curated": row["curated"],
@@ -121,7 +126,7 @@ def resolve(row, api):
 
 
 def weekly_rows(output, snapshot, downloads, trending):
-    """Use the pinned HF generator's size ceiling and host-memory routing."""
+    """Use the checked-out HF generator's size ceiling and host-memory routing."""
     import hf_adapters
 
     root = Path(hf_adapters.__file__).resolve().parents[1]
@@ -169,6 +174,7 @@ def discover(output, snapshot, downloads, trending):
                 {
                     "model": row["model_id"],
                     "family": row.get("model_type"),
+                    **(case or {}),
                     "status": "skip",
                     "stage": reason,
                 }
