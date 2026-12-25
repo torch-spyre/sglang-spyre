@@ -11,9 +11,13 @@ from sglang.srt.models.transformers import (
     TransformersEmbeddingModel as SGLangEmbeddingModel,
 )
 from sglang.srt.models.transformers import TransformersForCausalLM as SGLangCausalLM
+from sglang.srt.models.transformers import (
+    TransformersMultiModalForCausalLM as SGLangMultiModalCausalLM,
+)
 from sglang.srt.runtime_context import get_server_args
 from torch import nn
 
+from sglang_spyre_backend import _flash_attn_probe_compat
 from sglang_spyre_backend.hf_adapters import (
     AdapterBody,
     PagedAdapterAttention,
@@ -21,9 +25,8 @@ from sglang_spyre_backend.hf_adapters import (
     uses_hf_adapters,
     validate_config,
 )
-from sglang_spyre_backend import _flash_attn_probe_compat
 
-# transformers 5.23 x SGLang 0.5.23 (see _flash_attn_probe_compat): before any HF backbone module is imported.
+# Patch SGLang's availability probe before importing any HF backbone.
 _flash_attn_probe_compat()
 
 
@@ -46,6 +49,24 @@ class AdapterTransformersMixin:
         from sglang.srt.models.transformers import _init_on_device_without_buffers
         from transformers import AutoModel
         from transformers.models.auto.auto_factory import _get_model_class
+
+        if self.text_config is not self.config:
+            # CPU TP rounds up vision MLPs even at TP=1. Stock HF linears
+            # load the checkpoint directly, without SGLang's padding loader.
+            vision = getattr(self.config, "vision_config", None)
+            width = getattr(vision, "original_intermediate_size", None)
+            if width is not None:
+                vision.intermediate_size = width
+
+            # Composite checkpoints can advertise older custom implementations
+            # even when Transformers provides the stock class the adapter needs.
+            self.text_config._attn_implementation = "sglang"
+            with _init_on_device_without_buffers(torch.device("meta")):
+                return AutoModel.from_config(
+                    self.config,
+                    dtype=torch.get_default_dtype(),
+                    trust_remote_code=False,
+                )
 
         # As in spyre-inference, resolve the actual stock backbone even when
         # config.architectures is absent. Unknown/custom models stay upstream.
@@ -103,6 +124,13 @@ class AdapterTransformersMixin:
         if self._hf_adapters and self._adapter_loaded:
             raise ValueError("Reloading HF-adapters weights is not supported")
         result = super().load_weights(weights)
+        if self._hf_adapters and self.text_config is not self.config:
+            required = {f"model.{name}" for name, _ in self.model.named_parameters()}
+            if not self.text_config.tie_word_embeddings:
+                required.add("lm_head.weight")
+            missing = required.difference(result)
+            if missing:
+                raise ValueError(f"Missing checkpoint weights: {sorted(missing)[:5]}")
         if self._hf_adapters:
             if self.lm_head is not None and getattr(
                 self.text_config, "tie_word_embeddings", False
@@ -199,6 +227,30 @@ class TransformersForCausalLM(AdapterTransformersMixin, SGLangCausalLM):
     pass
 
 
+class TransformersMultiModalForCausalLM(
+    AdapterTransformersMixin, SGLangMultiModalCausalLM
+):
+    """Use SGLang's full checkpoint loader and the adapter's text-only forward."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Upstream handles the flattened SigLIP/CLIP tower for keys starting
+        # with vision_tower. Some checkpoints also include the model. prefix.
+        tower = getattr(self.model, "vision_tower", None)
+        if (
+            self._hf_adapters
+            and tower is not None
+            and not hasattr(tower, "vision_model")
+        ):
+            from sglang.srt.models.utils import WeightsMapper
+
+            self.weight_mapper = self.weight_mapper | WeightsMapper(
+                orig_to_new_prefix={
+                    "model.vision_tower.vision_model.": "model.vision_tower."
+                }
+            )
+
+
 class TransformersEmbeddingModel(AdapterTransformersMixin, SGLangEmbeddingModel):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
@@ -265,4 +317,7 @@ def install() -> None:
     from sglang.srt.models.registry import ModelRegistry
 
     ModelRegistry.models["TransformersForCausalLM"] = TransformersForCausalLM
+    ModelRegistry.models["TransformersMultiModalForCausalLM"] = (
+        TransformersMultiModalForCausalLM
+    )
     ModelRegistry.models["TransformersEmbeddingModel"] = TransformersEmbeddingModel

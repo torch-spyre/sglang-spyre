@@ -6,7 +6,8 @@ HF-adapters' model preparation and execution drivers with SGLang's serving
 infrastructure. It is an experimental, explicitly selected execution mode.
 
 The integration extends upstream SGLang's `sglang.srt.models.transformers`
-wrappers: `TransformersForCausalLM` for generation and
+wrappers: `TransformersForCausalLM` and `TransformersMultiModalForCausalLM`
+for text generation, and
 `TransformersEmbeddingModel` for embeddings. The extension lives in
 `sglang_spyre_backend/hf_adapters_transformers.py`. It uses stock HF model classes
 and loaded weights, with runtime adapter transformations and a backbone driver
@@ -69,7 +70,8 @@ changed globally, and ordinary Transformers mode delegates to upstream behavior.
 
 ## Generation
 
-Generation uses `TransformersForCausalLM` with
+Generation uses SGLang's `TransformersForCausalLM` or
+`TransformersMultiModalForCausalLM` wrapper with
 `attention_backend="spyre_paged"`. SGLang continues to own the paged KV cache,
 request scheduling, prefix reuse, chunked prefill and sampling.
 
@@ -126,8 +128,8 @@ disabled. An explicit positive `max_running_requests` bounds the batch shapes.
 
 Use a Linux Spyre host or runtime container with the IBM runtime and compiler
 installed, access to a Spyre accelerator, Python 3.11 or later, and `uv`. The
-project's dependency set uses SGLang 0.5.23, PyTorch 2.14.1, Transformers 5.23.0,
-tokenizers 0.23.2 and the Spyre RPM bundle `main_snap_2026_11_11_09`.
+project's dependency set uses SGLang 0.5.23, PyTorch 2.14.1, Transformers 5.26.0,
+tokenizers 0.23.3 and the Spyre RPM bundle `main_snap_2026_11_11_09`.
 `pyproject.toml` and `uv.lock` select the Python dependencies and source revisions;
 `spyre-rpms.lock` specifies the system packages. Python installation does not
 install those system RPMs.
@@ -136,7 +138,7 @@ From a SGLang-Spyre checkout, run:
 
 ```bash
 source /etc/bashrc
-uv sync --frozen --extra hf-adapters
+uv sync --extra hf-adapters --upgrade-package hf-adapters-spyre
 source .venv/bin/activate
 python -m sglang_oot_patches.apply
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
@@ -209,6 +211,13 @@ The current Python argument is `model_impl`, with CLI equivalent
 `json_model_override_args`, or
 `--json-model-override-args '{"spyre_model_preparation":"hf_adapters"}'` on the
 CLI. A field in a checkpoint's configuration alone does not activate the mode.
+
+### Text generation from multimodal checkpoints
+
+For a supported multimodal checkpoint, change `model_path` in the example
+above. Leave `enable_multimodal` unset or set it to `None` or `False`. Only
+text inputs are supported. The worker loads the full checkpoint, including
+the vision tower and projectors, but runs only the text decoder.
 
 ## Encode text
 
@@ -347,7 +356,7 @@ attention head widths; generation requires causal attention without an additiona
 position-bias tensor. Support for a Transformers model class does not imply
 support for every checkpoint variant.
 
-The current path excludes MoE, multimodal, encoder-decoder, hybrid and MLA models;
+The current path excludes multimodal inputs, MoE, encoder-decoder, hybrid and MLA models;
 embedding scoring/classification heads; quantization; LoRA; speculative decoding;
 mixed prefill/decode chunks; hierarchical caches; disaggregated serving; CPU
 weight backup or offload; overlapped weight loading; and weight reload. Load and

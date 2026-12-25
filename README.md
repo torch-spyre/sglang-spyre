@@ -12,7 +12,8 @@ prefix cache, which runs on the card.
 
 The [HF-adapters backend](docs/hf-adapters.md) also serves Hugging Face
 Transformers models on Spyre through SGLang's Transformers wrappers, for text
-generation and embeddings.
+generation and embeddings. [Weekly causal coverage](docs/weekly-causal.md)
+checks serving and compares generated tokens with a stock HF CPU reference.
 
 The pinned dependency versions are in [`docs/compatibility.md`](docs/compatibility.md).
 

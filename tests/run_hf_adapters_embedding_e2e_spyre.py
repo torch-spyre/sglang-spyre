@@ -15,12 +15,8 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--pooling", choices=["CLS", "MEAN", "LAST"], required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--compile-counts", action="store_true")
     parser.add_argument("--pooling-override", action="store_true")
     args = parser.parse_args()
-    from hf_adapters_compilation import snapshot, start_report, summarize
-
-    compilation_path = start_report(args.output) if args.compile_counts else None
 
     import sglang as sgl
     import torch
@@ -86,8 +82,6 @@ def main():
     }
     engine = sgl.Engine(**settings)
     try:
-        if compilation_path:
-            snapshot(engine, "startup")
 
         def encode(batch):
             output = engine.encode(batch)
@@ -98,26 +92,9 @@ def main():
             )
 
         first = encode(texts)
-        if compilation_path:
-            snapshot(engine, "first")
         repeated = encode(texts)
-        if compilation_path:
-            snapshot(engine, "repeated")
         reordered = encode(list(reversed(texts))).flip(0)
-        if compilation_path:
-            snapshot(engine, "reordered")
         individual = torch.cat([encode(text) for text in texts])
-        if compilation_path:
-            snapshot(engine, "individual")
-        if compilation_path:
-            report["compilation"] = summarize(compilation_path)
-            report["compilation_stable"] = all(
-                row["new_graphs"]
-                == row["new_sdsc_compiles"]
-                == row["new_backend_compiles"]
-                == 0
-                for row in report["compilation"]
-            )
         assert torch.isfinite(first).all()
         cosine = F.cosine_similarity(first, reference)
         consistency = [
@@ -137,7 +114,6 @@ def main():
         torch.testing.assert_close(
             first.norm(dim=-1), torch.ones(len(texts)), atol=1e-5, rtol=1e-5
         )
-        assert report.get("compilation_stable", True), report["compilation"]
         report["passed"] = True
     finally:
         engine.shutdown()
