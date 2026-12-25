@@ -71,6 +71,25 @@ def test_read_only_cache_miss_uses_temporary_storage(tmp_path, monkeypatch):
     assert scan.resolve_snapshot({}) == ("fallback", "temporary")
 
 
+def run_one_batch(root, cases, exit_code):
+    plan = root / "causal-catalog"
+    plan.mkdir()
+    scan.write_json(
+        plan / "catalog.json",
+        {
+            "snapshot_date": "2026-12-17",
+            "scanner_revision": "scanner",
+            "batches": ["one"],
+            "cases": cases,
+            "skipped": [],
+        },
+    )
+    scan.write_json(plan / "one.json", cases)
+    assert scan.sweep(cases, root / "causal-serving-one", 30) == exit_code
+    assert report_main(root) == exit_code
+    return json.loads((root / "summary.json").read_text())
+
+
 @pytest.mark.parametrize("family", ["opt", "granite4_vision"])
 def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     tmp_path, monkeypatch, family
@@ -136,22 +155,7 @@ def test_report_scores_inconsistent_outputs_on_their_own_prefixes(
     monkeypatch.setattr(scan, "run_stage", stage)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     case = {"model": f"tiny-{family}", "revision": "a" * 40}
-    plan = tmp_path / "causal-catalog"
-    plan.mkdir()
-    scan.write_json(
-        plan / "catalog.json",
-        {
-            "snapshot_date": "2026-12-17",
-            "scanner_revision": "scanner",
-            "batches": ["one"],
-            "cases": [case],
-            "skipped": [],
-        },
-    )
-    scan.write_json(plan / "one.json", [case])
-    assert scan.sweep([case], tmp_path / "causal-serving-one", 30) == 0
-    assert report_main(tmp_path) == 0
-    report = json.loads((tmp_path / "summary.json").read_text())
+    report = run_one_batch(tmp_path, [case], exit_code=0)
     assert report["counts"] == {"fail": 1}
     assert report["cache"] == {"shared_hit": 1}
     assert report["stages"] == {"consistency": 1, "mismatch": 1}
@@ -179,9 +183,14 @@ def test_rejects_short_or_nonfinite_responses(values):
 
 @pytest.mark.parametrize(
     "stage,status,exit_code",
-    [("invalid_output", "fail", 0), ("infrastructure", "error", 1)],
+    [
+        ("invalid_output", "fail", 0),
+        ("startup", "error", 0),
+        ("startup timeout", "error", 0),
+        ("infrastructure", "error", 1),
+    ],
 )
-def test_unscorable_output_vs_device_loss_on_last_model(
+def test_shard_and_report_exit_on_last_checkpoint(
     tmp_path, monkeypatch, stage, status, exit_code
 ):
     def run(command, log, deadline, env):
@@ -193,6 +202,10 @@ def test_unscorable_output_vs_device_loss_on_last_model(
         assert log.stem == "startup"
         if stage == "infrastructure":
             raise scan.DeviceUnavailable("card lost")
+        if stage == "startup":
+            raise RuntimeError("Exit -9; see startup.log")
+        if stage == "startup timeout":
+            raise subprocess.TimeoutExpired(command, 30)
         scan.write_json(
             command[-1],
             {
@@ -203,9 +216,15 @@ def test_unscorable_output_vs_device_loss_on_last_model(
         )
 
     monkeypatch.setattr(scan, "run_stage", run)
-    assert scan.sweep([{"model": "last"}], tmp_path, 30) == exit_code
-    (result,) = json.loads((tmp_path / "summary.json").read_text())
+    cases = [{"model": "last", "revision": "a" * 40}]
+    (result,) = run_one_batch(tmp_path, cases, exit_code)["rows"]
     assert (result["status"], result["stage"]) == (status, stage)
+
+
+def test_missing_worker_report_fails_shard(tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "run_stage", lambda *args: None)
+    with pytest.raises(FileNotFoundError, match="snapshot.json"):
+        scan.sweep([{"model": "missing"}], tmp_path, 30)
 
 
 def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatch):
@@ -213,6 +232,8 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
         directory = log.parent
         checkpoint = json.loads((directory / "case.json").read_text())["model"]
         if log.stem == "resolve_checkpoint":
+            if checkpoint == "unavailable":
+                raise RuntimeError("Exit 1; see resolve_checkpoint.log")
             scan.write_json(
                 directory / "snapshot.json", {"path": "snapshot", "source": "local"}
             )
@@ -257,14 +278,22 @@ def test_sweep_keeps_later_results_and_stops_on_device_loss(tmp_path, monkeypatc
     monkeypatch.setattr(scan, "run_stage", stage)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     cases = [
-        {"family": "llama", "model": key} for key in ("wrong", "ok", "lost", "skipped")
+        {"family": "llama", "model": key}
+        for key in ("wrong", "unavailable", "ok", "lost", "skipped")
     ]
     assert scan.sweep(cases, tmp_path, 30) == 1
     rows = json.loads((tmp_path / "summary.json").read_text())
-    assert [r["status"] for r in rows] == ["fail", "pass", "error", "unattempted"]
+    assert [r["status"] for r in rows] == [
+        "fail",
+        "error",
+        "pass",
+        "error",
+        "unattempted",
+    ]
     assert rows[0]["stage"] == "mismatch"
     assert rows[0]["serving"] == "pass"
-    assert rows[2]["stage"] == "infrastructure"
+    assert rows[1]["stage"] == "resolve_checkpoint"
+    assert rows[3]["stage"] == "infrastructure"
     assert "30/32" in (tmp_path / "summary.md").read_text()
 
 

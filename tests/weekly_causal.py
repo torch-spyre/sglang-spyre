@@ -12,7 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
-from weekly_causal_report import validation_details
+from weekly_causal_report import coverage_exit_code, validation_details
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "weekly_causal.json"
@@ -308,14 +308,9 @@ def evaluate(row, directory, timeout, cache=None):
         row["serving"] = "fail" if row["failures"] else "pass"
         run("reference", [HERE / "weekly_causal_reference.py", report, reference])
         record_validation(row, json.loads(reference.read_text()))
-    except (
-        OSError,
-        ValueError,
-        RuntimeError,
-        KeyError,
-        TypeError,
-        subprocess.TimeoutExpired,
-    ) as exc:
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        # A worker exit or timeout is a checkpoint outcome. Let supervisor
+        # failures (e.g. cannot spawn the worker or read its report) propagate.
         stage = row["stage"]
         if stage == "startup":
             row["serving"] = "fail"
@@ -404,7 +399,7 @@ def sweep(cases, output, timeout):
     if summary_path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary_path, "a") as stream:
             stream.write(markdown)
-    return int(any(row["status"] in {"error", "unattempted"} for row in rows))
+    return coverage_exit_code(rows)
 
 
 def main():

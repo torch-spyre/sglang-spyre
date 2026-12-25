@@ -72,9 +72,11 @@ forward after warmup, 16 greedy tokens per request with finite log probabilities
 prefix reuse and identical token IDs on repeat, reorder, cache flush and
 individual requests. It tests the engine API, not HTTP.
 
-The weekly scan records validation failures as coverage results. A green job
-means the scan completed; use the report to see which checkpoints passed.
-The standalone serving probe still exits nonzero on a failed check.
+A green weekly job means the scan completed. The shard and aggregate report
+record validation failures (`fail`) and per-checkpoint execution errors
+(`error`) without failing the job. These include missing checkpoint files,
+engine startup failures, per-model timeouts and CPU reference errors. The
+standalone serving probe still exits nonzero on a failed check.
 
 - **Serving consistency:** the first token that differs from the original
   batch is shown for each affected request and phase. Reordered responses
@@ -89,9 +91,9 @@ The summary shows the first CPU mismatch, the served token's CPU rank
 token positions start at 1 in Actions and 0 in JSON. One checkpoint can
 have several failure reasons but contributes only once to the failure count.
 
-Execution errors and unattempted cases still fail the run. Device loss or a
-worker group that cannot be cleaned up stops that batch. The report checks
-model IDs and revisions against the plan, including missing batches.
+Setup failures, device loss, failed worker cleanup and broken reporting still
+fail the run. The aggregate report also fails if a planned checkpoint was
+not attempted, its result is missing or its revision differs from the plan.
 
 Actions retains these artifacts for 35 days:
 

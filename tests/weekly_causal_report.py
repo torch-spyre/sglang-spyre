@@ -7,6 +7,16 @@ from collections import Counter
 from pathlib import Path
 
 
+def coverage_exit_code(rows):
+    """Checkpoint errors are results. Fail only if coverage was interrupted."""
+    return int(
+        any(
+            row["status"] == "unattempted" or row.get("stage") == "infrastructure"
+            for row in rows
+        )
+    )
+
+
 def validation_details(rows):
     """Show the first differing token per request and the first CPU miss per phase."""
     consistency = []
@@ -123,7 +133,7 @@ def main(root):
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as stream:
             stream.write(text)
-    return int(bool(counts["error"] or counts["unattempted"]))
+    return coverage_exit_code(report["rows"])
 
 
 if __name__ == "__main__":
