@@ -232,7 +232,7 @@ def activate():
         # worker calls init_backend(), so the model-config repairs are installed
         # here, deferred until SGLang's config module finishes importing.
         _install_when_imported(
-            "sglang.srt.utils.hf_transformers.config",
+            "sglang.srt.hf_transformers.config",
             "sglang_spyre_backend.models",
             "install_config_hooks",
         )

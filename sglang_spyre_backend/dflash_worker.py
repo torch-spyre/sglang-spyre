@@ -102,20 +102,20 @@ class _Sampler:
     def __init__(self, device):
         self.out = torch.empty(0, dtype=torch.int64, device=device)
 
-    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
+    def prepare_step(self, *, bs: int, sampling_info) -> None:  # SGLang 1.0.1 (0.5.x: stage_sampling_params)
         pass
 
 
 class _DraftRunner:
-    """``draft_model_runner`` stand-in: the target's KV index translator, and ``forward`` = one DFlash2 proposal."""
+    """``draft_model_runner`` stand-in: the target's KV ids (``RunnerIds``), and ``forward`` = one DFlash2 proposal."""
 
     def __init__(self, worker):
         self.worker = worker
         self.attn_backend = None
 
     @property
-    def kv_index_translator(self):  # built after the memory pools; read at each draft
-        return self.worker.target_worker.model_runner.kv_index_translator
+    def runner_ids(self):  # SGLang 1.0.1 (0.5.x: kv_index_translator); built after the memory pools
+        return self.worker.target_worker.model_runner.runner_ids
 
     def forward(self, forward_batch):
         w = self.worker
@@ -178,6 +178,27 @@ class TapStore:
         return self.rows[slots]
 
 
+def _tree_verify_rows(tokens, parents, positions, custom_mask):
+    """SGLang 1.0.1 ``VerifyRows`` of a bs-1 tree verify: ``tokens [1, N]``, ``parents[i]`` the parent row of row
+    ``i`` (parent-first rows, -1 for the root); the first-child / next-sibling links in row order."""
+    from sglang.srt.sampling.verify_rows import VerifyRows
+
+    n = len(parents)
+    child = torch.full((1, n), -1, dtype=torch.int64)
+    sibling = torch.full((1, n), -1, dtype=torch.int64)
+    last = {}
+    for i in range(1, n):
+        p = int(parents[i])
+        if p in last:
+            sibling[0, last[p]] = i
+        else:
+            child[0, p] = i
+        last[p] = i
+    dev = tokens.device
+    return VerifyRows(draft_tokens=tokens.reshape(1, n), positions=positions, next_child=child.to(dev),
+                      next_sibling=sibling.to(dev), custom_mask=custom_mask, full_mask=False)
+
+
 def spyre_dflash_worker_cls():
     from sglang.srt.speculative import dflash_worker_v2 as up
     from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -222,10 +243,36 @@ def spyre_dflash_worker_cls():
             self._warned_sampling_fallback = False
             self._warned_lilicorr_eager = False
             self._draft_probs_buf = None
-            self._logged_first_verify = False
             self._full_embed_gpu = None
             self._tp_sync = up.SpecTpSync(up.get_dp_tp_group())
             up.check_simulate_acc_token_mode()
+            self._simulated_acc_len_rng = (
+                up.simulated_acc_len_generator(target_worker.random_seed) if up.SIMULATE_ACC_LEN > 0 else None
+            )
+            # SGLang 1.0.1 features the Spyre worker does not run (upstream's "off" values): no PP split (the
+            # draft is hosted here), no draft KV ring, no corrector, no aux graph / side stream, no fused select,
+            # no sparse verify, no commit metadata kernels, no megakernel runtime.
+            self._hosts_draft = True
+            self.draft_kv_ring = None
+            self.corrector_context = None
+            self.has_corrector = False
+            self.corrector = None
+            self._corrector_sampler = None
+            self._corrector_sampling_enabled = False
+            self._aux_graph_runner = None
+            self._logged_aux_graph_mismatch = False
+            self._use_aux_graph = False
+            self._aux_overlap = False
+            self._aux_stream = None
+            self._aux_done = None
+            self._use_commit_metadata = False
+            self._mamba_commit_buffers = None
+            self._sharded_greedy_logits = False
+            self._sparse_verify = None
+            self._fused_select = None
+            self._megakernel_dflash_runtime = None
+            self._batched_small_copy = False
+            self._draft_compact_page_size = None
             if get_parallel().attn_dp_enabled:
                 raise NotImplementedError("Spyre DFLASH: dp attention is not supported")
             self.draft_owns_attention = False  # sglang eagle.9
@@ -316,6 +363,11 @@ def spyre_dflash_worker_cls():
 
             self._draft_worker = None
             self.draft_model_runner = _DraftRunner(self)
+            # The target's head: the Spyre drafter has no head of its own (upstream _resolve_dflash_sampling_head
+            # with has_own_lm_head=False); 1.0.1's decode step requires one.
+            from sglang.srt.lora.layers import unwrap_lora_layer
+
+            self._sampling_lm_head = unwrap_lora_layer(target_worker.model_runner.model.lm_head)
             self._draft_sampler = _Sampler(self.device)
             self.draft_model = SimpleNamespace(is_nemotron_35_draft=False, lilicorr=None, block_size=self.block_size)
             self.selector = True  # a selector draft: the worker reads _draft_sampler.out
@@ -338,7 +390,7 @@ def spyre_dflash_worker_cls():
                          "_draft_greedy_local_max_buf", "_draft_greedy_local_arg_buf",
                          "_draft_greedy_best_rank_buf", "_draft_greedy_rank_index_buf",
                          "_draft_greedy_selected_ids_buf", "_selector_sample", "_fused_kv_helper",
-                         "_accept_len_buf"):
+                         "_num_correct_drafts_buf"):
                 setattr(self, name, None)
             self._draft_greedy_gather_cap = self._draft_greedy_local_cap = self._draft_greedy_index_cap = 0
             self._draft_block_spec_info = up.make_draft_block_spec_info(
@@ -350,8 +402,12 @@ def spyre_dflash_worker_cls():
             self._use_triton_compact_rebuild = False
             self._accept_bonus_buffer_cap = 0
             self._accept_bonus_buffer_slot = 0
-            self._commit_lens_bufs, self._bonus_id_bufs, self._out_tokens_bufs, self._new_seq_lens_bufs = [], [], [], []
+            self._accept_lens_bufs, self._bonus_tokens_bufs, self._accept_tokens_bufs = [], [], []
+            self._new_seq_lens_bufs = []
             self._target_logits_processor = None  # full verify logits; argmax on the host
+            # Upstream's verify planner setup: the info dumper, and SGLANG_RAGGED_VERIFY_MODE (static only: the
+            # confidence-scheduled modes need upstream's selector sampler, so they raise here as upstream does).
+            self._init_verify_planner()
             if get_parallel().tp_rank == 0:
                 logger.info("Spyre DFLASH: %s, block %d, taps %s, drafter replicated on every rank%s",
                             os.path.basename(path.rstrip("/")), self.block_size, self.dflash_cfg.target_layer_ids,
@@ -384,7 +440,7 @@ def spyre_dflash_worker_cls():
         def prewarm_sampling(self):
             return None
 
-        def forward_batch_generation(self, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None):
+        def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
             # sglang's step verbatim; its CUDA-stream bookkeeping (Tensor.record_stream on the carried seq_lens)
             # has no meaning on the host / Spyre, where it raises: a no-op for this call only.
             original = torch.Tensor.record_stream
@@ -399,7 +455,8 @@ def spyre_dflash_worker_cls():
                     from sglang_spyre_backend import profiling as _prof
                     result = _prof.dflash_round(self, lambda: self._forward_tree(batch, on_publish))
                 else:
-                    result = super().forward_batch_generation(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+                    result = super().forward_batch_generation(batch, on_publish=on_publish,
+                                                              pp_proxy_tensors=pp_proxy_tensors)
             finally:
                 torch.Tensor.record_stream = original
             if not extend and self._round_shape is not None and self.adaptive.form == "delta-fold2" \
@@ -595,20 +652,27 @@ def spyre_dflash_worker_cls():
                 draft_token_num=n,
                 device=device,
             )
-            kv_loc_plan = self.target_worker.model_runner.kv_index_translator.plan(
+            iteration_ids = self.target_worker.model_runner.runner_ids.plan(
                 req_pool_indices=batch.req_pool_indices,
                 seq_lens=prefix_lens,
                 seq_lens_cpu=batch.seq_lens_cpu if batch.seq_lens_cpu is not None else draft_input.nxt_kv_lens_cpu,
                 write_virtual=verify_out_cache_loc,
                 read_extent=n,
             )
+            # SGLang 1.0.1: the verify's sampling-time logit edits go through the sampling pipeline, bound to the
+            # verify rows before the forward (0.5.x: apply_dflash_verify_logits_adjustments after it).
+            verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+                batch, _tree_verify_rows(tree.tokens, parents, positions, tree.tree_mask.reshape(-1).to(device))
+            )
+            if verify.needs_host_tree:
+                raise NotImplementedError("Spyre DFLASH tree: grammar / custom logit processors are not supported")
             verify_input = DFlashVerifyInput(
                 draft_token=tree.tokens.reshape(-1).to(device),
                 positions=positions,
                 draft_token_num=n,
                 custom_mask=tree.tree_mask.reshape(-1).to(device),
                 capture_hidden_mode=up.CaptureHiddenMode.FULL,
-                kv_loc_plan=kv_loc_plan,
+                iteration_ids=iteration_ids,
             )
             verify_input.spyre_tree_parents = [parents]
             batch.out_cache_loc = verify_out_cache_loc
@@ -618,18 +682,15 @@ def spyre_dflash_worker_cls():
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
             verify_forward_batch, _ = verify_input.prepare_for_verify(batch, self.target_worker)
             batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu_backup, seq_lens_sum_backup
+            verify_forward_batch.mark_forward_metadata_ready()  # 1.0.1 form of skip_attn_backend_init=True
             target_out = self.target_worker.forward_batch_generation(
-                batch=None, forward_batch=verify_forward_batch, is_verify=True, skip_attn_backend_init=True
+                batch=None, forward_batch=verify_forward_batch, is_verify=True
             )
             logits_output = target_out.logits_output
-            if batch.sampling_info is not None:
-                up.apply_dflash_verify_logits_adjustments(
-                    next_token_logits=logits_output.next_token_logits, sampling_info=batch.sampling_info,
-                    draft_token_num=n,
-                )
+            logits, _ = verify.adjust(logits_output, host_tree=None, barrier=self.target_worker.sampling_barrier)
 
             # 3) greedy tree accept (host): follow the child whose token is the target's argmax
-            predict = logits_output.next_token_logits.to("cpu").float().argmax(-1).reshape(n)
+            predict = logits.to("cpu").float().argmax(-1).reshape(n)
             toks = tree.tokens[0]
             path, cur = [0], 0
             while True:
@@ -940,7 +1001,12 @@ def spyre_dflash_worker_cls():
             return tokens
 
         def _append_target_hidden_to_draft_kv_by_loc(self, *, target_hidden, cache_loc, positions,
-                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None):
+                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None,
+                                                     swa_cache_loc=None, projected=False, corrector_locs=None):
+            # SGLang 1.0.1 adds swa_cache_loc (draft sliding-window ids; the drafter keeps its own rows), projected
+            # (only from the aux graph runner, which never runs here) and corrector_locs (no corrector).
+            if projected:
+                raise NotImplementedError("Spyre DFLASH: pre-projected target taps (aux graph) are not supported")
             if target_hidden is None or target_hidden.numel() == 0:
                 return
             if self._drafter is None:

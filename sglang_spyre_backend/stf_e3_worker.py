@@ -68,14 +68,15 @@ def resident_worker_cls(base):
             # no-move drafter context: 16 slots per round (holes masked); compaction is a later step
             return int(os.environ.get("SPYRE_STF_DRAFT_ROWS", str(16 * 512)))
 
-        def forward_batch_generation(self, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None):
+        def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
             extend = batch.forward_mode.is_extend() or batch.is_extend_in_batch
             if extend or batch.forward_mode.is_idle():
                 self._stf = None  # a new prefill (bs 1): the resident state restarts with the next segment
                 n_save = self.tree_n
                 self.tree_n = 0
                 try:
-                    return super().forward_batch_generation(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+                    return super().forward_batch_generation(batch, on_publish=on_publish,
+                                                            pp_proxy_tensors=pp_proxy_tensors)
                 finally:
                     self.tree_n = n_save
             original = torch.Tensor.record_stream
@@ -253,7 +254,7 @@ def resident_worker_cls(base):
                 self._stf_dbg = (ids_h, par_h, dep_h)
                 base = prefix_lens + slot_base
                 locs = locs_all[slot_base : slot_base + n]
-                kv_plan = self.target_worker.model_runner.kv_index_translator.plan(
+                kv_plan = self.target_worker.model_runner.runner_ids.plan(
                     req_pool_indices=batch.req_pool_indices, seq_lens=base,
                     seq_lens_cpu=torch.tensor([p0 + slot_base], dtype=torch.int64), write_virtual=locs, read_extent=n)
                 tmask = chain_mask
@@ -269,7 +270,7 @@ def resident_worker_cls(base):
                     positions=((base + torch.tensor(dep_h)) if "pos" in dbg else (base + torch.arange(n))).to(
                         torch.int64).to(device),
                     draft_token_num=n, custom_mask=tmask.reshape(-1).to(device),
-                    capture_hidden_mode=up.CaptureHiddenMode.FULL, kv_loc_plan=kv_plan)
+                    capture_hidden_mode=up.CaptureHiddenMode.FULL, iteration_ids=kv_plan)
                 vin.spyre_tree_parents = [par_h if "gdn" in dbg else chain]  # else shapes only (DevicePlan)
                 batch.out_cache_loc = locs
                 sl_cpu, sl_sum, sl = batch.seq_lens_cpu, batch.seq_lens_sum, batch.seq_lens
@@ -282,8 +283,8 @@ def resident_worker_cls(base):
                           tuple(fb.seq_lens.shape), fb.seq_lens.tolist(), getattr(fb.spec_info, "draft_token_num", None),
                           tuple(fb.out_cache_loc.shape), flush=True)
                 batch.seq_lens, batch.seq_lens_cpu, batch.seq_lens_sum = sl, sl_cpu, sl_sum
-                out = self.target_worker.forward_batch_generation(batch=None, forward_batch=fb, is_verify=True,
-                                                                  skip_attn_backend_init=True)
+                fb.mark_forward_metadata_ready()  # SGLang 1.0.1 form of skip_attn_backend_init=True
+                out = self.target_worker.forward_batch_generation(batch=None, forward_batch=fb, is_verify=True)
                 lo = out.logits_output
                 stf["last_taps"] = lo.hidden_states.reshape(n, -1)
                 stf["last_lo"] = lo

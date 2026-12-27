@@ -1009,8 +1009,8 @@ class _ForestDraftRunner:
         self.attn_backend = None
 
     @property
-    def kv_index_translator(self):
-        return self.worker.target_worker.model_runner.kv_index_translator
+    def runner_ids(self):  # SGLang 1.0.1 (0.5.x: kv_index_translator)
+        return self.worker.target_worker.model_runner.runner_ids
 
     def forward(self, forward_batch):
         w = self.worker
@@ -1090,13 +1090,13 @@ def forest_worker_cls(base):
                 if get_parallel().tp_rank == 0:
                     logger.warning("Spyre DFLASH forest: self-test re-checks %s", "FROZEN (timed wave)" if on else "on")
 
-        def forward_batch_generation(self, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None):
+        def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
             self._cur_batch = batch
             self._sync_selftest_freeze()
             extend = batch.forward_mode.is_extend() or batch.is_extend_in_batch
             if extend or batch.forward_mode.is_idle():
                 shadow_flush("access")  # a prefill / idle step never runs on a held commit
-                return super().forward_batch_generation(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+                return super().forward_batch_generation(batch, on_publish=on_publish, pp_proxy_tensors=pp_proxy_tensors)
             worker = self
             original = up.DFlashVerifyInput
 
@@ -1124,7 +1124,8 @@ def forest_worker_cls(base):
                 from sglang_spyre_backend import profiling as _prof
 
                 parent = super().forward_batch_generation
-                return _prof.dflash_round(self, lambda: parent(batch, on_publish, grammar_barrier, pp_proxy_tensors))
+                return _prof.dflash_round(
+                    self, lambda: parent(batch, on_publish=on_publish, pp_proxy_tensors=pp_proxy_tensors))
             finally:
                 up.DFlashVerifyInput = original
                 if va is not None:
@@ -1137,6 +1138,14 @@ def forest_worker_cls(base):
             head, or the round needs real logits)."""
             if os.environ.get(DEVICE_ARGMAX_ENV, "0") != "1":
                 return None
+            # SGLang 1.0.1 reads a deferred verify shard through next_token_logits_layout (kind "vocab") and
+            # materialize_deferred_logits, not 0.5.x's is_deferred_shard / finish_deferred_gather that VerifyArgmax
+            # answers; until VerifyArgmax speaks the new layout the round keeps the full-logits path (exact, slower).
+            if not getattr(self, "_warned_argmax_101", False):
+                self._warned_argmax_101 = True
+                logger.warning("Spyre DFLASH forest: %s=1 is not ported to SGLang 1.0.1 yet; the verify keeps the "
+                               "full logits", DEVICE_ARGMAX_ENV)
+            return None
             self._selector_sample = None
             if not self._can_skip_verify_logits(batch, batch.sampling_info):
                 return None
@@ -1234,7 +1243,10 @@ def forest_worker_cls(base):
         # -- accept, KV compaction, GDN commit ---------------------------------------------------------------
 
         def _accept_block(self, *, candidates, next_token_logits, sampling_info, draft_input, prefix_lens, bs,
-                          target_predict):
+                          target_predict, cutoff_verify_lens=None, sparse_support=None):
+            # SGLang 1.0.1: a planned verify cutoff (SGLANG_RAGGED_VERIFY_MODE) and the sparse verify are off here
+            if cutoff_verify_lens is not None or sparse_support is not None:
+                raise NotImplementedError("Spyre DFLASH forest: ragged / sparse verify is not supported")
             f = self._forest
             n = self.n_nodes
             if target_predict is None:
@@ -1269,7 +1281,12 @@ def forest_worker_cls(base):
                 self._shape_policy.observe(int(accept.sum()), bs)
                 st["shape_policy"] = self._shape_policy.stats()
             dev = self.device
-            return (accept.to(dev), commit_lens.to(dev), bonus.to(dev), out_tokens.to(dev), None)
+            from sglang.srt.sampling.verify_accept import BlockAccept
+
+            # SGLang 1.0.1's accept record (0.5.x: the tuple accept, commit, bonus, out, new_seq_lens)
+            commit_lens = commit_lens.to(dev)
+            return BlockAccept(num_correct_drafts=accept.to(dev), bonus_tokens=bonus.to(dev), accept_lens=commit_lens,
+                               tokens=out_tokens.to(dev), new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype))
 
         def _move_kv(self, prefix_lens, paths, bs):
             mr = self.model_runner
@@ -1306,7 +1323,10 @@ def forest_worker_cls(base):
         # -- the drafter's context rows ----------------------------------------------------------------------
 
         def _append_target_hidden_to_draft_kv_by_loc(self, *, target_hidden, cache_loc, positions,
-                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None):
+                                                     cache_loc_2d=None, commit_lens=None, extend_lens=None,
+                                                     swa_cache_loc=None, projected=False, corrector_locs=None):
+            if projected:  # SGLang 1.0.1: only the aux graph runner (never built here) pre-projects
+                raise NotImplementedError("Spyre DFLASH forest: pre-projected target taps are not supported")
             if target_hidden is None or target_hidden.numel() == 0:
                 return
             if self._drafter is None:

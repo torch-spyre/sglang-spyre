@@ -194,9 +194,8 @@ class Reference:
 
         feats = torch.cat([f for f, _ in self.ctx[req]])
         pos = torch.cat([p for _, p in self.ctx[req]])
-        # flashinfer's top-k is CUDA-only; sglang's own fallback (torch.topk) is the host path.
-        with sglang_rank(), torch._dynamo.config.patch(disable=True), \
-                patch("sglang.srt.models.dflash._flashinfer_top_k", None):
+        # flashinfer's top-k is CUDA-only; SGLang 1.0.1's radix_topk takes torch.topk for a host tensor itself.
+        with sglang_rank(), torch._dynamo.config.patch(disable=True):
             ctx_hidden = self.model.project_target_hidden(feats)
             for layer, stub in zip(self.model.layers, self.attns):
                 a = layer.self_attn
@@ -290,7 +289,7 @@ def test_rounds_match_sglang_dflash2(prompts, block, window):
     ref = Reference(cfg_hf, sd, embed, lm_head, block)
     log = _run_rounds(drafter, prompts, rounds=4, ref=ref)
     from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
-    from sglang.srt.speculative.dflash_worker_v2 import _commit_accept
+    from sglang.srt.speculative.dflash_utils import block_accept_tokens as _commit_accept  # 1.0.1 name
 
     for r, rec in enumerate(log):
         for w, want in enumerate(rec["ref"]):

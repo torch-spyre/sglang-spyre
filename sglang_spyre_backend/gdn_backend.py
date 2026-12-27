@@ -341,7 +341,7 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
     # -- device-resident states ---------------------------------------------
 
     def _pool_tensors(self, layer_id: int):
-        cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
+        cache = self.state_layer_cache(layer_id)
         return cache.conv[0], cache.temporal
 
     def _to_host(self, layer_id: int, slots) -> None:
@@ -830,7 +830,7 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         x = mixed_qkv.float()
         b = b.float()
         a = a.float()
-        cache = self.req_to_token_pool.mamba2_layer_cache(p.layer_id)
+        cache = self.state_layer_cache(p.layer_id)
         conv_pool = cache.conv[0]  # [S+1, C, K-1]
         ssm_pool = cache.temporal  # [S+1, HV, Dv, Dk]
         self._to_host(p.layer_id, step.slots)
@@ -1078,14 +1078,17 @@ def scatter_mamba_states_after_mtp_verify_torch(
     mamba_track_indices: Optional[torch.Tensor],
     mamba_steps_to_track: Optional[torch.Tensor],
     src_indices_raw: Optional[torch.Tensor] = None,
+    skip_ssm: bool = False,
 ) -> None:
     """Torch-index form of SGLang's Triton ``scatter_mamba_states_after_mtp_verify``.
 
     For every request ``i``: ``temporal[:, slot_i] = intermediate_ssm[:, i, step_i]``
     and each ``conv[:, slot_i] = intermediate_conv_window[:, i, step_i]`` (all
     mamba layers at once), plus the same for the radix track slots when given.
+    ``skip_ssm`` (SGLang 1.0.1) leaves the SSM state to the caller, as upstream does
+    for the lossless GDN tuple verify; only the conv windows are scattered then.
     """
-    pairs = [(mamba_caches.temporal, mamba_caches.intermediate_ssm)]
+    pairs = [] if skip_ssm else [(mamba_caches.temporal, mamba_caches.intermediate_ssm)]
     pairs += list(zip(mamba_caches.conv, mamba_caches.intermediate_conv_window))
     for dst, src in pairs:
         if dst.numel() == 0:

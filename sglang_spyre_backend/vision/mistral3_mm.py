@@ -66,11 +66,14 @@ def patch_llava_processor_cache() -> None:
     """SGLang 0.5.23's ``LlavaMultimodalProcessor`` (the Mistral3/Llava wrapper) delegates to an ``inner`` processor
     and never runs ``BaseMultimodalProcessor.__init__``, so it has no ``mm_preprocess_cache``: the tokenizer
     manager's ``flush_cache`` (POST /flush_cache, needed with the prefix cache on) raised AttributeError after
-    the scheduler had flushed, and shutdown logged the same error. Delegate the clear to ``inner``. Idempotent."""
+    the scheduler had flushed, and shutdown logged the same error. Delegate the clear to ``inner``. Idempotent.
+
+    SGLang 1.0.1's wrapper is a factory (``__new__`` returns the inner processor itself, which runs the base
+    ``__init__`` and owns its cache), so there is nothing to patch there."""
     from sglang.srt.multimodal.processors import llava
 
     cls = getattr(llava, "LlavaMultimodalProcessor", None)
-    if cls is None or getattr(cls, "_spyre_cache_patch", False):
+    if cls is None or getattr(cls, "_spyre_cache_patch", False) or "__new__" in vars(cls):
         return
 
     def clear_preprocess_cache(self):

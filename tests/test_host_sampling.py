@@ -66,8 +66,8 @@ def test_install_patches_sglang_simple_path(monkeypatch):
     stock = getattr(stock, "__wrapped__", stock)
     calls = []
 
-    def fake_stock(probs, sampling_seed=None, positions=None):  # stands in for SGLang's seeded (compiled) path
-        calls.append(sampling_seed)
+    def fake_stock(probs, sampling_seeds=None, positions=None):  # stands in for SGLang's seeded (compiled) path
+        calls.append(sampling_seeds)
         return torch.zeros(probs.shape[0], dtype=torch.int32)
 
     try:
@@ -84,7 +84,7 @@ def test_install_patches_sglang_simple_path(monkeypatch):
         assert torch.equal(got, inverse_cdf_sample(probs)) and calls == []
         # seeded requests keep SGLang's deterministic path
         seed = torch.tensor([1, 2, 3, 4])
-        patched(probs, sampling_seed=seed, positions=torch.arange(4))
+        patched(probs, sampling_seeds=seed, positions=torch.arange(4))
         assert len(calls) == 1 and calls[0] is seed
     finally:
         sampler_mod.sampling_from_probs_torch = stock
