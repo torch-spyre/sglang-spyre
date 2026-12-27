@@ -8,6 +8,9 @@ Parts:
 * ``dverify`` (card) -- the delta verify graph only (``DeltaTreeRunner.tree_verify[_batch]``) at (n, B).
 * ``dcommit`` (card) -- the delta commit graph only, on verify scratch computed on the host from the DL16
   round trip and uploaded (one graph per process).
+* ``dcommit_layers`` (card) -- the checker commit forms on serving's dataflow (card V3 verify outputs): KREC
+  (``SPYRE_GDN_DELTA_COMMIT_KREC``) and several layers per launch (``SPYRE_GDN_DELTA_COMMIT_LAYERS``), ``--layers``
+  commits per round, timed with ``--freeze-timing``.
 * ``node`` (card) -- the node path (``DeviceGDNStates.tree_verify[_batch]``) at (n, B): the baseline.
 
 Card parts compare the first launch against (a) the same form run eagerly on the host from the DL16 round
@@ -112,8 +115,14 @@ def pf_tree(t, gen, topk=4, deep=0.6, max_depth=None):
     return par
 
 
+CHAIN = [False]  # --chain: every request's tree is an n-node chain (the DFlash2 K=1 forest's shape)
+
+
 def trees_for(n, nreq, seed):
-    """Request 0: the fixed EAGLE-like tree; the rest: random parent-first EAGLE-shape trees."""
+    """Request 0: the fixed EAGLE-like tree; the rest: random parent-first EAGLE-shape trees. ``--chain``: every
+    request is the chain ``[-1, 0, 1, ..., n-2]`` (the batched DFlash2 chain through the delta verifier)."""
+    if CHAIN[0]:
+        return [[-1] + list(range(n - 1)) for _ in range(nreq)]
     gen = torch.Generator().manual_seed(seed + 100 * n + nreq)
     # no fixed tree for e.g. n=24 (pb1_split3rows, 2026-11-28): request 0 gets a random parent-first tree too
     first = list(TREES[n]) if n in TREES else pf_tree(n, gen)
@@ -476,6 +485,7 @@ def card_dverify(args, device):
         res["stopped"] = "wrong numerics on first verify"
         return res
     call = lambda: delta_verify(run, store, w, slots, q_d, ba_d, plist, conv_pool, ssm_pool)  # noqa: E731
+    _freeze_for_timing(args)
     res.update(_time(call, args.iters))
     res["verify_launches_total"] = run.verifies
     if args.profile:
@@ -623,6 +633,93 @@ def card_dcommit_serving(args, device):
             res["stopped"] = f"wrong numerics on draw {k}"
             return res
     res["commits"] = run.commits
+    return res
+
+
+def _freeze_for_timing(args):
+    """``--freeze-timing``: stop the graph self-test RE-checks for the timed calls only (the first launch of every
+    graph was already checked above; serving benches freeze at the timed-wave boundary the same way). Without it the
+    timed loop includes a host CPU node-forest reference per checked call (probe3-dverify: B1 125 ms 'sync')."""
+    if getattr(args, "freeze_timing", False):
+        from sglang_spyre_backend import spyre_selftest
+
+        spyre_selftest.freeze(True)
+
+
+def card_dcommit_layers(args, device):
+    """The checker commit forms on serving's dataflow (2026-12-16): the card V3 verify produces scratch / kept qkvz /
+    roots (as ``dcommit_serving``), then ``--layers`` layer commits per round through
+    :meth:`DeltaTreeRunner.commit_many` in the form the env selects (ONE form per process):
+    ``SPYRE_GDN_DELTA_COMMIT_KREC`` (0: k scratch, canon copies; 1: k recomputed, no copies) and
+    ``SPYRE_GDN_DELTA_COMMIT_LAYERS`` (layers per launch). Every layer of a round commits the same pending verify
+    (independent inputs per launch slot; the cost is per layer). Checks each draw's committed states vs the eager host
+    commit on the CPU copies of the same device inputs, the host node path and fp32, then (``--iters``) times a round of
+    ``--layers`` commits: ``sync_ms`` / ``pipe_ms`` per round, ``launches_per_round``."""
+    if dl.canon_commit_mode() == "0" and not args.allow_known_wrong:
+        return {"part": "dcommit_layers", "stopped": "raw-layout commit = the pf3 known-wrong form (canon mode 0)"}
+    study, cfg, w, plist, slots, host_in, dev_in, rt_in = _card_case(args, device)
+    qkvz, ba, conv_pool, ssm_pool = host_in
+    q_d, ba_d = dev_in
+    q_rt, ba_rt, cp_rt, sp_rt = rt_in
+    n, nreq = args.n, args.B
+    store = dev.DeviceGDNStates(device)
+    run = dl.DeltaTreeRunner()
+    run.fold_depth = args.fold_depth or None
+    delta_verify(run, store, w, slots, q_d, ba_d, plist, conv_pool, ssm_pool)
+    _sync()
+    pend = delta_pending(store)
+    mark(f"dcommit_layers: card verify done krec={dl.commit_krec_enabled()} layers/launch={dl.commit_layers()}")
+    hq, hscr = _rt(pend.qkvz), [_rt(t) for t in pend.scratch]
+    hroots = [tuple(_rt(t) for t in r) for r in pend.roots]
+    hparams = (pend.params[0], tuple(_rt(t) for t in pend.params[1]))
+    hpend = dl.DeltaPending(dl.DeltaTreeRunner(eager=True), dev.DeviceGDNStates("cpu"), 0, pend.plan, hq, hroots, hscr,
+                            hparams, pend.slots)
+    hpend.runner.fold_depth = run.fold_depth
+    node_ref = dev.DeviceGDNStates("cpu")
+    node_verify(node_ref, w, slots, q_rt, ba_rt, plist, cp_rt, sp_rt)
+    st_node = node_states(node_ref)
+    nl = max(1, args.layers)
+    pends = [dl.DeltaPending(run, store, i, pend.plan, pend.qkvz, pend.roots, pend.scratch, pend.params, pend.slots,
+                             ba=pend.ba, src=pend.src) for i in range(nl)]
+    reqs = list(range(nreq))
+    draws = [[0] * nreq] + commit_draws(plist, args.draws, args.seed)
+    res = {"part": "dcommit_layers", "n": n, "B": nreq, "layers": nl, "krec": dl.commit_krec_enabled(),
+           "layers_per_launch": dl.commit_layers(), "fold_depth": args.fold_depth, "canon_mode": dl.canon_commit_mode(),
+           "split3": dl.split3_enabled(), "src": pend.src, "draws": []}
+    for k, steps in enumerate(draws):
+        c0 = run.commits
+        outs = run.commit_many([(pp, reqs, steps) for pp in pends])
+        _sync()
+        ref = hpend.commit_rows(reqs, steps)
+        host = {}
+        for b in range(min(nreq, args.hreq)):
+            conv0 = dev.conv_state_from_device(dev.conv_state_to_device(cp_rt[b + 1:b + 2])).float()
+            host[b] = host_tree(study, cfg, w, plist[b], q_rt, ba_rt, conv0, sp_rt[b + 1:b + 2], off=b * n,
+                                nodes=[steps[b]])[steps[b]]
+        out0 = [tuple(_rt(t) for t in o) for o in outs[0]]
+        same = all(torch.equal(_rt(x), y) for o in outs[1:] for a, b in zip(o, out0) for x, y in zip(a, b))
+        d = {"steps": steps, "launches": run.commits - c0,
+             "ssm_rel_vs_host_graph": max(_state_err(a, b)["rel_l2"] for a, b in zip(out0, ref)),
+             "ssm_rel_vs_host_node": max(_state_err(a, st_node[b * n + s])["rel_l2"]
+                                         for b, (a, s) in enumerate(zip(out0, steps))),
+             "ssm_rel_vs_fp32": max(_err(dev.join_hilo(out0[b][1], out0[b][2]), host[b][2])["rel_l2"] for b in host),
+             "conv_exact_vs_host_graph": all(torch.equal(a[0], b[0]) for a, b in zip(out0, ref)),
+             "layers_identical": bool(same),
+             "finite": all(bool(torch.isfinite(t.float()).all()) for o in out0 for t in o)}
+        res["draws"].append(d)
+        mark(f"dcommit_layers: draw {k} {json.dumps(d)}")
+        if (not d["finite"] or d["ssm_rel_vs_host_graph"] > 1e-3 or not d["conv_exact_vs_host_graph"]
+                or not d["layers_identical"]):
+            res["stopped"] = f"wrong numerics on draw {k}"
+            return res
+    if args.iters:
+        steps = draws[-1]
+        _freeze_for_timing(args)
+        c0 = run.commits
+        res.update(_time(lambda: run.commit_many([(pp, reqs, steps) for pp in pends]), args.iters))
+        res["launches_per_round"] = (run.commits - c0) / (2 * args.iters)
+        if args.profile:
+            res.update(_profile(lambda: run.commit_many([(pp, reqs, steps) for pp in pends]), min(args.iters, 5)))
     return res
 
 
@@ -822,6 +919,7 @@ def run_deferred(args, device):
             cd_run.accept(cd_store, slots, last[1])
         call()
         _sync()
+        _freeze_for_timing(args)
         agg["fold_layer_timing"] = _time(call, args.time_iters)
         if args.profile:
             agg["fold_layer_profile"] = _profile(call, 5)
@@ -833,7 +931,7 @@ def run_deferred(args, device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--part", default="cpureal", choices=["cpureal", "dverify", "dcommit", "dcommit_serving", "node", "deferred", "dfold"])
+    ap.add_argument("--part", default="cpureal", choices=["cpureal", "dverify", "dcommit", "dcommit_serving", "dcommit_layers", "node", "deferred", "dfold"])
     ap.add_argument("--n", type=int, default=16)
     ap.add_argument("--B", type=int, default=1)
     ap.add_argument("--rows", type=int, default=0, help="row bucket R (default B*n)")
@@ -858,9 +956,14 @@ def main():
     ap.add_argument("--device-index", type=int, default=0)
     ap.add_argument("--no-card-materialize", action="store_true", help="deferred (card): skip the final card commit")
     ap.add_argument("--cpu-dry-run", action="store_true")
+    ap.add_argument("--layers", type=int, default=48, help="dcommit_layers: layer commits per round")
+    ap.add_argument("--freeze-timing", action="store_true",
+                    help="dverify / dcommit_layers / deferred: no self-test re-checks inside the timed calls")
+    ap.add_argument("--chain", action="store_true", help="every tree an n-node chain (DFlash2 K=1 shape)")
     ap.add_argument("--allow-known-wrong", action="store_true",
                     help="dcommit_serving: run the raw-layout commit (the pf3 known-wrong form; needs the user's OK)")
     args = ap.parse_args()
+    CHAIN[0] = args.chain
     if args.part == "cpureal":
         cpu_real(args)
         return
@@ -879,7 +982,7 @@ def main():
         device = torch.device("spyre")
     mark(f"start part={args.part} n={args.n} B={args.B} device={device}")
     fn = {"node": card_node, "dverify": card_dverify, "dcommit": card_dcommit,
-          "dcommit_serving": card_dcommit_serving, "deferred": run_deferred,
+          "dcommit_serving": card_dcommit_serving, "dcommit_layers": card_dcommit_layers, "deferred": run_deferred,
           "dfold": run_deferred}[args.part]  # dfold = the deferred rounds (fold2 by default; launch_cutter)
     result = fn(args, device)
     print("PROBE_RESULT=" + json.dumps(result), flush=True)

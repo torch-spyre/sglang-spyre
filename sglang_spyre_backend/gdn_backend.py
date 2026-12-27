@@ -636,7 +636,13 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
 
             pend = next(iter(ds.pending.values()))
             dp = pend.states if isinstance(pend, gdn_device.BatchPending) else pend[1]
-            if isinstance(dp, gdn_tree_delta.DeltaPending):
+            if isinstance(dp, gdn_tree_delta.DeltaPending) and isinstance(pend, gdn_device.BatchPending):
+                # B > 1 forest (dflash_forest): map slots to forest requests; a live request without an accepted
+                # row cannot defer (the fold commits every request): commit now through commit_batch instead
+                src = None if src_indices is None else [int(x) for x in src_indices.reshape(-1).tolist()]
+                if gdn_tree_delta.runner().accept_batch(ds, slots, steps, src):
+                    return True
+            elif isinstance(dp, gdn_tree_delta.DeltaPending):
                 # no launch: the accepted row's commit folds into the next verify graph of each layer
                 gdn_tree_delta.runner().accept(ds, slots[: dp.plan.nreq], steps[: dp.plan.nreq])
                 return True
@@ -649,9 +655,12 @@ class SpyreGDNAttnBackend(MambaAttnBackendBase):
         if len(slots) < 1 or len(steps) < 1:
             ds.pending.clear()
             return True
+        from sglang_spyre_backend import gdn_tree_delta
+
         if tslots is not None:
+            # the multi-layer commit has no radix track: the per-layer commit writes the track slot
             ds.commit(slots[0], steps[0], tslots[0], tsteps[0])
-        else:
+        elif not gdn_tree_delta.commit_bs1_layers(ds, slots[0], steps[0]):  # SPYRE_GDN_DELTA_COMMIT_LAYERS > 1
             ds.commit(slots[0], steps[0])
         return True
 

@@ -1944,6 +1944,22 @@ def _tp_rank() -> int:
         return 0
 
 
+def _set_delta_forest_bucket(args, kwargs) -> None:
+    """``SPYRE_GDN_TREE_DELTA=1``: the B > 1 delta forest (:func:`install`) builds its verify / commit graphs for the
+    request bucket (pow2 of the live B, capped at max_running_requests), as the DFlash forest worker does."""
+    from sglang_spyre_backend import gdn_tree_delta
+
+    if not gdn_tree_delta.delta_enabled():
+        return
+    from sglang_spyre_backend import dflash_forest
+
+    for a in (*args, *kwargs.values()):
+        m = getattr(a, "max_running_requests", None)
+        if m:
+            dflash_forest._BUCKET[0] = int(m)
+            return
+
+
 def stats_worker_cls():
     """``EagleHarnessWorker`` that appends one JSON line per decode round (verify width, accept lengths, round
     time) to ``$SPYRE_EAGLE_ROUND_LOG`` on TP rank 0; the round itself is the harness's."""
@@ -1957,6 +1973,10 @@ def stats_worker_cls():
         _spyre_rounds = 0
         _spyre_prof = None
         _spyre_phase: dict = {}
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            _set_delta_forest_bucket(args, kwargs)
 
         def _spyre_wrap_phases(self) -> None:
             """Per-round phase times (draft / verify / draft extend / native decode), each fenced by a card
@@ -2474,6 +2494,14 @@ def install() -> None:
     if not hasattr(eagle_utils.verify_tree_greedy_func, "_spyre_original"):
         eagle_utils.verify_tree_greedy_func = _verify_tree_greedy_dispatch(eagle_utils.verify_tree_greedy_func)
     install_host_spec_ops()
+    # SPYRE_GDN_TREE_DELTA=1: the EAGLE tree verifies through the same delta verifier as the DFlash forest and STF
+    # (batch 1: gdn_backend's delta branch; B > 1: the forest's delta hook, one verify + one commit graph per layer).
+    from sglang_spyre_backend import gdn_tree_delta
+
+    if gdn_tree_delta.delta_enabled():
+        from sglang_spyre_backend import dflash_forest
+
+        dflash_forest.install_gdn_forest()
     _install_draft_config_fix()
     if _env_on(GREEDY_STATS_ENV):
         _wrap_install_device_lm_head()

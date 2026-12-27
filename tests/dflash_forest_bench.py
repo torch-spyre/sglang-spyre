@@ -33,6 +33,13 @@ TARGET = "Qwen/Qwen3.8-27B"
 DRAFT = "z-lab/Qwen3.8-27B-DFlash2"
 
 
+def _load1():
+    try:
+        return float(open("/proc/loadavg").read().split()[0])
+    except OSError:
+        return None
+
+
 async def _refill(engine, cases, b, n, new_tokens):
     """``n`` requests (item ``i % cases``), at most ``b`` in flight: each finished request is replaced at once."""
     sampling = dict(temperature=0.0, ignore_eos=True, max_new_tokens=new_tokens)
@@ -65,13 +72,16 @@ def main() -> None:
     p.add_argument("--all-cases", type=int, default=1, help="1: timed waves rotate through every item (default)")
     p.add_argument("--slow-round-ms", type=float, default=5000.0, help="rounds above this: compile / re-check rounds")
     p.add_argument("--warmup-waves", type=int, default=2, help="warm-up waves at B >= cases (default 2)")
-    p.add_argument("--kv-mult", type=float, default=2.0,
-                   help="max_total_tokens = (max B + 1) x context x this (default 2: room for B GDN state slots)")
+    p.add_argument("--kv-mult", type=float, default=1.0,
+                   help="max_total_tokens = (max B + 1) x context x this (default 1; KV_MULT=2 faulted forest NOSPEC on the card)")
     p.add_argument("--refill", type=int, default=0,
                    help="after the waves: N requests kept B in flight (a finished request is replaced at once), "
                         "aggregate tok/s = N x new / wall: serving throughput without the per-wave drain tail")
     p.add_argument("--logprobs", action="store_true")
-    p.add_argument("--bench", default="mmlu", choices=["mmlu", "realistic"],
+    p.add_argument("--logprobs-pass", action="store_true",
+                   help="after the timed waves of each B, the same waves once more with top-2 logprobs (untimed): the "
+                        "batch_gate reference of a spec-free run (--ref-key logprob_waves), timing stays logprob-free")
+    p.add_argument("--bench", default="mmlu", choices=["mmlu", "realistic", "realistic16"],
                    help="realistic: tests/data/realistic_cases.json (HumanEval 0-4 + 5 SPEED-Bench first turns, chat-templated; batch_scaler SPAB K1). Sampling stays ignore_eos: the realistic spec-free reference makes 128 tokens on all 10")
     p.add_argument("--reference", type=Path)
     p.add_argument("--output", type=Path, required=True)
@@ -102,8 +112,9 @@ def main() -> None:
     import sglang as sgl
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    if args.bench == "realistic":
-        cases = json.loads((Path(__file__).parent / "data" / "realistic_cases.json").read_text())[: args.cases]
+    if args.bench in ("realistic", "realistic16"):
+        name = "realistic16_cases.json" if args.bench == "realistic16" else "realistic_cases.json"
+        cases = json.loads((Path(__file__).parent / "data" / name).read_text())[: args.cases]
     else:
         cases = load_cases(tokenizer)[: args.cases]
     engine_args = dict(
@@ -154,8 +165,12 @@ def main() -> None:
             waves = []
             for w in range(n_waves):
                 k = offsets[w]
+                from _loadmax import LoadMax
+
+                _lm = LoadMax().start()
                 wall, done = loop.run_until_complete(_wave(engine, cases[k:] + cases[:k], b, args.max_new_tokens,
                                                            args.logprobs))
+                _wave_load_max = _lm.stop()
                 reqs = []
                 for i, case, out, lat in done:
                     ids = out.get("output_ids")
@@ -167,7 +182,8 @@ def main() -> None:
                         row.update(_compare(out, ref[case["prompt_sha256"]]))
                     reqs.append(row)
                 waves.append(dict(wall_s=wall, aggregate_tok_s=b * args.max_new_tokens / wall,
-                                  per_user_tok_s=statistics.mean(r["tok_s"] for r in reqs), requests=reqs))
+                                  per_user_tok_s=statistics.mean(r["tok_s"] for r in reqs), requests=reqs, load_max=_wave_load_max,
+                                  load_end=_load1()))
             rows = _rounds(round_log)[mark:]  # the timed waves' rounds only (before any refill rounds)
             refill = None
             if args.refill and b > 1:
@@ -229,6 +245,15 @@ def main() -> None:
                 first_divergences=sorted({r.get("first_divergence") for w in waves for r in w["requests"]
                                           if r.get("first_divergence") is not None}),
             )
+            if args.logprobs_pass:
+                lp_waves = []
+                for w in range(n_waves):
+                    k = offsets[w]
+                    _, done = loop.run_until_complete(_wave(engine, cases[k:] + cases[:k], b, args.max_new_tokens, True))
+                    lp_waves.append(dict(requests=[dict(req=i, subject=case["subject"], output_ids=out.get("output_ids"),
+                                                        meta_info_logprobs=out.get("meta_info", {}).get("output_top_logprobs"))
+                                                   for i, case, out, _ in done]))
+                entry["logprob_waves"] = lp_waves
             per_b.append(entry)
             print(f"[forest] B={b}: aggregate {entry['aggregate_tok_s']:.2f} tok/s, per-user "
                   f"{entry['per_user_tok_s']:.2f} tok/s, full rounds {entry['full_rounds']} median "

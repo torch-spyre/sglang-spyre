@@ -420,6 +420,11 @@ GDN_MODES = {
                    SPYRE_GDN_TREE_DELTA_SPLIT3="0"),  # fold2 again in the same process (state-carryover check)
     "fold3": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="1",
                   SPYRE_GDN_TREE_DELTA_SPLIT3="1"),
+    # checker forms (2026-12-16): delta3 + the commit without the k scratch (KREC), + several layers per commit launch
+    "delta3k": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="0",
+                    SPYRE_GDN_TREE_DELTA_SPLIT3="1", SPYRE_GDN_DELTA_COMMIT_KREC="1"),
+    "delta3kl": dict(SPYRE_GDN_DEVICE="1", SPYRE_GDN_TREE_DELTA="1", SPYRE_GDN_TREE_DELTA_DEFER="0",
+                     SPYRE_GDN_TREE_DELTA_SPLIT3="1", SPYRE_GDN_DELTA_COMMIT_KREC="1", SPYRE_GDN_DELTA_COMMIT_LAYERS="8"),
 }
 
 
@@ -467,7 +472,7 @@ def _null_ctx():
     yield None
 
 
-# (B > 1 with SPYRE_GDN_TREE_DELTA_DEFER=1 runs the node forest: dflash_forest routes only the non-deferred delta form)
+# (B > 1 with SPYRE_GDN_TREE_DELTA_DEFER=1: the deferred fold through the forest hook, test_forest_checker_forms_lossless)
 @pytest.mark.parametrize("gdn", ["node", "delta", "delta3"])
 @pytest.mark.parametrize("oracle", [False, True])
 def test_forest_b16_is_lossless(models, oracle, gdn):
@@ -495,6 +500,104 @@ def test_forest_b16_is_lossless(models, oracle, gdn):
         assert sizes_seen <= {1, 2, 4, 8, 16}, f"a draining batch built per-B delta graphs: {sorted(sizes_seen)}"
     if gdn in ("fold2", "fold3"):
         assert verifies > 0, "the delta-form forest did not run"
+
+
+@pytest.mark.parametrize("gdn", ["delta3k", "delta3kl", "fold2", "fold3"])
+@pytest.mark.parametrize("bs", [1, 4, 8])
+def test_forest_checker_forms_lossless(models, bs, gdn):
+    """Checker forms (2026-12-16) token-equal to spec-free at B = 1, 4, 8 (oracle drafts, so paths get accepted):
+    KREC commit, KREC + 8 layers per commit launch, and the deferred fold (fold2 / SPLIT3 fold3), which at B > 1 now
+    runs through the forest's delta hook (tree_verify_deferred + accept_batch) instead of the node forest."""
+    from sglang_spyre_backend import gdn_tree_delta as gtd
+
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, gdn, bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free: {[(got[i], want[i]) for i in bad[:2]]}"
+    assert max(sizes) == bs
+    run = gtd.runner()
+    sizes_seen = {len(k[3]) for k in run._plans if len(k) > 3 and isinstance(k[3], tuple)}
+    assert sizes_seen <= {1, 2, 4, 8, 16}, f"per-B delta graphs: {sorted(sizes_seen)}"
+    if gdn.startswith("fold"):
+        assert run.deferred_verifies > 0, "the deferred fold did not run"
+        if bs > 1:
+            assert run.batch_accepts > 0, "no B > 1 accept was deferred into a fold"
+    else:
+        assert verifies > 0 and commits > 0, "the delta forest did not run"
+    print(f"\nchecker {gdn} B={bs}: verifies {verifies} commits {commits} deferred {run.deferred_verifies} "
+          f"batch accepts {run.batch_accepts} materialized {run.materialized} fold forms {dict(gtd.FOLD_FORMS)} stats {getattr(worker, 'forest_stats', None)}")
+
+
+@pytest.mark.parametrize("bs", [4, 8])
+def test_forest_chain_k1_node_is_lossless(models, bs):
+    """The batched DFlash2 chain baseline (blog 2026-12-16): K = 1 (every tree a chain of the block's top-1 tokens,
+    the upstream DFlash2 recipe's proposal) through the node-path GDN forest, at B = 4 and 8."""
+    target, draft = models
+    prompts = _prompts(bs=bs)
+    with _env(SPYRE_DFLASH_FOREST_K="1"):
+        want, got, sizes, worker, _ = _forest_run(target, draft, prompts, True, "node", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert max(sizes) == bs
+    print(f"\nchain K=1 B={bs}: {getattr(worker, 'forest_stats', None)}")
+
+
+@pytest.mark.parametrize("bs", [1, 4, 8])
+def test_forest_chain_k1_delta_is_lossless(models, bs):
+    """The fair batched DFlash2 chain (blog 2026-12-16): K = 1 chains through the SAME delta verifier STF uses
+    (SPLIT3 3-graph verify + the single forest commit, split commit off), so DFlash2 vs STF differs only in the
+    drafter / tree. Token-equal to spec-free at B = 1, 4, 8."""
+    from sglang_spyre_backend import gdn_tree_delta as gtd
+
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    g0, s0 = gtd.VERIFY3_CALLS[0], F.SPLIT_STATS["split"]
+    with _env(SPYRE_DFLASH_FOREST_K="1", SPYRE_DFLASH_FOREST_SPLIT_COMMIT="0"):
+        want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, "delta3", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert max(sizes) == bs
+    assert verifies > 0 and commits > 0, "the delta forest did not run"
+    assert gtd.VERIFY3_CALLS[0] > g0, "the 3-graph verify did not run"
+    assert F.SPLIT_STATS["split"] == s0, "the split (csubH) commit ran"
+    print(f"\nchain K=1 delta B={bs}: {getattr(worker, 'forest_stats', None)}")
+
+
+def test_shape_policy_picks_the_better_kind():
+    """ShapePolicy: seeds both kinds, then runs the one with more accepted drafts per request-round, re-measuring the
+    other one round in every ``explore``; with one kind (K = 1) it always returns it."""
+    pol = F.ShapePolicy(4, seed=2, explore=8)
+    seq = []
+    for _ in range(40):
+        k = pol.choose()
+        seq.append(k)
+        pol.observe(3 if k == 1 else 1, 1)  # the chain accepts more here
+    assert seq[:4] == [4, 1, 4, 1]
+    tail = seq[4:]
+    assert tail.count(1) > 0.8 * len(tail) and 4 in tail, seq
+    pol = F.ShapePolicy(4, seed=2, explore=8)
+    for _ in range(40):
+        k = pol.choose()
+        pol.observe(3 if k == 4 else 1, 1)
+    assert pol.picks[4] > pol.picks[1]
+    one = F.ShapePolicy(1)
+    assert {one.choose() for _ in range(5)} == {1}
+
+
+@pytest.mark.parametrize("bs", [1, 4])
+def test_forest_shape_policy_delta_is_lossless(models, bs):
+    """STF with the tree-vs-chain shape policy through the delta verifier: token-equal, both kinds ran."""
+    target, draft = models
+    prompts = _prompts(bs=bs) if bs > 1 else _prompts(1, seed=9)
+    with _env(SPYRE_DFLASH_FOREST_SHAPE_POLICY="1", SPYRE_DFLASH_FOREST_SPLIT_COMMIT="0"):
+        want, got, sizes, worker, (verifies, commits) = _forest_run(target, draft, prompts, True, "delta3", bs)
+    bad = [i for i in range(bs) if got[i] != want[i]]
+    assert not bad, f"requests {bad} differ from spec-free"
+    assert verifies > 0 and commits > 0
+    sp = worker.forest_stats["shape_policy"]
+    assert all(v > 0 for v in sp["picks"].values()), sp
+    print(f"\nshape policy B={bs}: {sp}")
 
 
 def test_forest_b16_refill_joins_keep_drafter_width(models):
@@ -550,7 +653,7 @@ ACTS = "/home/galbloch/sgl-tp/agent-gdn/study/acts.pt"
 
 
 @pytest.mark.skipif(not os.path.exists(ACTS), reason="real Qwen3.8 GDN layer activations (pf2 study data)")
-def test_split_commit_bit_equal_real_layer():
+def test_split_commit_bit_equal_real_layer(monkeypatch):
     """The per-request-depth commit (short paths in the forest graph at a small depth + the long paths in a picked
     subset graph) is bit-equal to the one-graph commit, on a real Qwen3.8 GDN layer (48, TP4 rank 0), B=16, n=8."""
     import spyre_gdn_tree_delta_probe as pr
@@ -558,6 +661,7 @@ def test_split_commit_bit_equal_real_layer():
     from sglang_spyre_backend import gdn_device as dev
     from sglang_spyre_backend import gdn_tree_delta as dl
 
+    monkeypatch.setenv(F.SPLIT_COMMIT_ENV, "1")  # CPU: the eager subset graph (the device form is banned)
     study, cfg, w, acts = pr._real_layer(48, 0, ACTS)
     nreq, n = 16, 8
     qkvz, ba, conv_pool, ssm_pool = pr.build_case(study, cfg, w, acts, nreq, n, 64)
@@ -586,3 +690,33 @@ def test_split_commit_bit_equal_real_layer():
                 assert torch.equal(g, e), f"request {b} step {st[b]}: split commit differs"
     assert split_seen >= 3, f"the split path ran {split_seen} times"
     print(f"\nsplit commit: {F.SPLIT_STATS}")
+
+
+def test_split_commit_off_by_default(monkeypatch):
+    """No default path reaches the banned picked-subset commit (csubH*): split_commit is the one-graph commit unless
+    SPYRE_DFLASH_FOREST_SPLIT_COMMIT=1."""
+    monkeypatch.delenv(F.SPLIT_COMMIT_ENV, raising=False)
+
+    class DP:
+        roots = ["r0", "r1"]
+
+        def commit_rows(self, reqs, steps):
+            return ["one-graph"] * len(reqs)
+
+    def banned(*a, **k):
+        raise AssertionError("commit_subset reached by default")
+
+    monkeypatch.setattr(F, "commit_subset", banned)
+    assert F.split_commit(DP(), [0, 1], [0, 7]) == ["one-graph", "one-graph"]
+
+
+def test_csubh_device_compile_refused_without_opt_in(monkeypatch):
+    """On a non-CPU device the csubH* graph raises unless SPYRE_DFLASH_FOREST_ALLOW_CSUBH=1 (wrong numerics on the card,
+    2026-12-16)."""
+    monkeypatch.delenv(F.CSUBH_OPT_IN_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="banned on device"):
+        F._subset_fn(torch.device("meta"), "csubH1of4x8d8")
+    monkeypatch.setenv(F.CSUBH_OPT_IN_ENV, "0")
+    with pytest.raises(RuntimeError, match="banned on device"):
+        F._subset_fn(torch.device("meta"), "csubH2of8x8d4")
+    assert F._subset_fn(torch.device("cpu"), "csubH1of4x8d8") is F.commit_subset_graph

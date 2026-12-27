@@ -9,7 +9,7 @@
 #   NOSPEC=1 (the same waves spec-free); LOGPROBS=1; TMO (s, default 14400)
 #   ARGMAX (default 1 since 2026-11-26; 0 = the full-logits verify): SPYRE_DFLASH_FOREST_DEVICE_ARGMAX=1 + SPYRE_DEVICE_LM_HEAD=1 (verify ids from 16-row chunk-stats pieces,
 #     no full-logits D2H; LOGPROBS=1 rounds keep the logits path by design)
-#   SRC (default agent-b16/src); KV_MULT (default 2: max_total_tokens = (B+1) x ctx x KV_MULT, room for B GDN slots)
+#   SRC (default agent-b16/src); KV_MULT (default 1: max_total_tokens = (B+1) x ctx x KV_MULT; 2 faulted forest NOSPEC on the card)
 #   REFILL=N: after the waves, N requests kept B in flight (serving throughput without the per-wave drain tail)
 # Writes $SRC/results/forest-tp4-$TAG.{json,log,rounds.jsonl}.
 set +u
@@ -34,10 +34,11 @@ if [ -f "$KEPT" ]; then for kv in $(cat "$KEPT"); do export "$kv"; done; fi
 EXTRA=""
 [ "${NOSPEC:-0}" = 1 ] && EXTRA="$EXTRA --no-spec"
 [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
+[ "${LOGPROBS_PASS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs-pass"  # untimed top-2 reference waves after the timed ones
 [ -n "${BENCH:-}" ] && EXTRA="$EXTRA --bench $BENCH"  # batch_scaler: BENCH=realistic (SPAB K1)
 cd $SRC
 echo "run_dflash_forest_tp4: TAG=$TAG BS=${BS:-1,16} NEW=${NEW:-128} REF=$REF kept=$(cat $KEPT 2>/dev/null) $(env | grep -E '^SPYRE_(DFLASH|GDN|DEVICE)' | sort | tr '\n' ' ')"
 timeout ${TMO:-14400} $PY tests/dflash_forest_bench.py --tp-size 4 --draft "$DRAFT" --batch-sizes ${BS:-1,16} \
   --max-new-tokens ${NEW:-128} --waves ${WAVES:-2} --context-length 2048 --cases ${CASES:-5} --draft-tokens 8 \
-  --kv-mult ${KV_MULT:-2} --refill ${REFILL:-0} --reference "$REF" $EXTRA --output $O/forest-tp4-$TAG.json > $O/forest-tp4-$TAG.log 2>&1
+  --kv-mult ${KV_MULT:-1} --refill ${REFILL:-0} --reference "$REF" $EXTRA --output $O/forest-tp4-$TAG.json > $O/forest-tp4-$TAG.log 2>&1
 echo "FOREST_DONE rc=$?"

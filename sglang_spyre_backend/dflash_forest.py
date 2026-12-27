@@ -296,6 +296,52 @@ def split_draft(drafter, rank: int, world: int, anchors: Sequence[int], pending,
     return tokens, parents, depth
 
 
+SHAPE_POLICY_ENV = "SPYRE_DFLASH_FOREST_SHAPE_POLICY"  # 1: per-round tree (K = k_use) vs chain (K = 1), ShapePolicy
+
+
+class ShapePolicy:
+    """Per-round choice between the adaptive tree (``K = k_use``) and the DFlash2 chain (``K = 1``) for the whole
+    forest (blog 2026-12-16: STF must never lose to DFlash2). Both shapes fill the same ``n`` verify rows per request,
+    so the drafter and the delta verify cost the same; the policy keeps the shape with the higher measured accepted
+    drafts per request-round. Each kind is seeded ``seed`` rounds (alternating), then the better one runs, and the
+    other is re-measured one round in every ``explore``. The decision reads only the accept results, identical on
+    every TP rank, so every rank picks the same K. Lossless either way (greedy tree accept)."""
+
+    def __init__(self, k_use: int, seed: int = 4, explore: int = 32, window: int = 64):
+        self.kinds = [k_use, 1] if k_use != 1 else [1]
+        self.seed, self.explore, self.window = seed, explore, window
+        self.obs = {k: [] for k in self.kinds}
+        self.rounds = 0
+        self.picks = {k: 0 for k in self.kinds}
+        self.last = self.kinds[0]
+
+    def mean(self, k: int) -> float:
+        o = self.obs[k][-self.window:]
+        return sum(a for a, _ in o) / max(1, sum(n for _, n in o))
+
+    def choose(self) -> int:
+        i = self.rounds
+        if len(self.kinds) == 1:
+            k = self.kinds[0]
+        elif i < self.seed * len(self.kinds):
+            k = self.kinds[i % len(self.kinds)]
+        else:
+            best = max(self.kinds, key=lambda q: (self.mean(q), q == self.kinds[0]))
+            other = [q for q in self.kinds if q != best][0]
+            k = other if (i % self.explore) == self.explore - 1 else best
+        self.last = k
+        self.picks[k] += 1
+        return k
+
+    def observe(self, accepted: int, requests: int) -> None:
+        self.obs[self.last].append((int(accepted), int(requests)))
+        self.rounds += 1
+
+    def stats(self) -> dict:
+        return dict(picks={str(k): v for k, v in self.picks.items()},
+                    mean_accept={str(k): round(self.mean(k), 3) for k in self.kinds})
+
+
 def assign_slots(slots: List[List[Optional[str]]], rids: Sequence[str], cap: Optional[int] = None):
     """Sticky request -> (rank, slot) placement, identical on every rank (the same batch order everywhere).
 
@@ -374,8 +420,10 @@ _BUCKET = [0]  # the forest's request bucket (max_running_requests): every delta
 def install_gdn_forest() -> None:
     """``SPYRE_GDN_TREE_DELTA=1`` at B > 1: route ``SpyreGDNAttnBackend._verify_device``'s batch branch to
     ``DeltaTreeRunner.tree_verify_batch`` and ``DeviceGDNStates.commit_batch`` of a delta forest to
-    ``DeltaPending.commit_rows`` (all requests in one commit graph per layer). Batch 1 and every other path are
-    unchanged (they run the owners' code). Idempotent."""
+    ``DeltaPending.commit_rows`` (all requests in one commit graph per layer). With ``SPYRE_GDN_TREE_DELTA_DEFER=1``
+    the B > 1 verify is ``DeltaTreeRunner.tree_verify_deferred`` (the previous accept folded in; accept in
+    ``commit_device_verify`` -> ``accept_batch``), and a deferred commit whose batch no longer matches is materialized
+    first. Batch 1 and every other path are unchanged (they run the owners' code). Idempotent."""
     if _GDN_INSTALLED[0]:
         return
     from sglang_spyre_backend import gdn_backend as gb
@@ -389,7 +437,18 @@ def install_gdn_forest() -> None:
         t = step.draft_token_num
         nreq = len(step.slots)
         deferred = getattr(gb, "gdn_delta_deferred", lambda: False)()
-        if (gtd.delta_enabled() and not deferred and nreq > 1 and step.parents is not None
+        if (deferred and self.dev_states is not None and gtd.runner().has_deferred(p.layer_id)
+                and (nreq > 1 or step.parents is not None)):
+            # the batch changed since the deferred accept (a request finished / joined, B -> 1): land that commit
+            # now (one commit graph for this layer), then this verify starts from the null fold
+            want = list(step.slots)
+            b_ = request_bucket(nreq) if nreq > 1 else 0
+            if b_ and nreq < b_:
+                want += [want[0]] * (b_ - nreq)
+            dp_prev = gtd.runner()._deferred[p.layer_id][0]
+            if tuple(int(s) for s in want) != dp_prev.slots:
+                gtd.runner().materialize(self.dev_states, [p.layer_id])
+        if (gtd.delta_enabled() and nreq > 1 and step.parents is not None
                 and min(step.slots) >= 0 and qkvz.shape[0] >= nreq * t):
             parents = [list(map(int, q)) for q in step.parents]
             check_parent_first(parents)
@@ -416,8 +475,14 @@ def install_gdn_forest() -> None:
                                        "device (eager cat)", rows, need)
                     qkvz = torch.cat([qkvz, qkvz[: 1].expand(need - rows, -1)], dim=0)
                     ba = torch.cat([ba, ba[: 1].expand(need - rows, -1)], dim=0)
-            y = gtd.runner().tree_verify_batch(self.dev_states, p.layer_id, dev_params, slots, starts,
-                                               qkvz, ba, parents, conv_pool, ssm_pool)
+            if deferred:
+                # SPYRE_GDN_TREE_DELTA_DEFER=1 at B > 1 (checker 2026-12-16): the previous round's accepted commit
+                # folds into this verify (fold2 / SPLIT3 fold3); the null fold after a decode / prefill / batch change
+                y = gtd.runner().tree_verify_deferred(self.dev_states, p.layer_id, dev_params, slots, qkvz, ba,
+                                                      parents, conv_pool, ssm_pool)
+            else:
+                y = gtd.runner().tree_verify_batch(self.dev_states, p.layer_id, dev_params, slots, starts,
+                                                   qkvz, ba, parents, conv_pool, ssm_pool)
             return y[:rows] if y.shape[0] > rows else y
         return orig_verify(self, p, dev_params, qkvz, ba)
 
@@ -438,6 +503,8 @@ def install_gdn_forest() -> None:
         if shadow:
             shadow_flush("access")  # an older stash (none in the forest's order) lands before this commit
         stash, kept = [], 0
+        # SPYRE_GDN_DELTA_COMMIT_LAYERS > 1 (no shadow, no split commit): several layers per commit launch
+        many = [] if (gtd.commit_layers() > 1 and not shadow and os.environ.get(SPLIT_COMMIT_ENV, "0") != "1") else None
         for layer_id, pend in self.pending.items():
             dp = pend.states
             reqs, st, sl = [], [], []
@@ -455,9 +522,17 @@ def install_gdn_forest() -> None:
                 stash.append((layer_id, dp, reqs, st, sl))  # SPYRE_DFLASH_FOREST_COMMIT_SHADOW: launched later
                 continue
             kept += 1
+            if many is not None:
+                many.append((layer_id, dp, reqs, st, sl))
+                continue
             outs = split_commit(dp, reqs, st)  # one graph, or short paths + a picked long-path subset
             for slot, r in zip(sl, reqs):
                 self.entries[(layer_id, slot)] = outs[r]
+        if many:
+            res = gtd.runner().commit_many([(dp, reqs, st) for _, dp, reqs, st, _ in many])
+            for (layer_id, _, reqs, _, sl), outs in zip(many, res):
+                for slot, r in zip(sl, reqs):
+                    self.entries[(layer_id, slot)] = outs[r]
         self.pending.clear()
         if stash:
             shadow_put(self, stash)
@@ -597,6 +672,10 @@ def _install_entries_guard(cls) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 
 SPLIT_COMMIT_ENV = "SPYRE_DFLASH_FOREST_SPLIT_COMMIT"
+# The picked-subset commit graph (csubH*) gave wrong numerics on the card (2026-12-16: self-test max_rel 0.10-0.42 on
+# all 4 TP ranks, forest:csubH1of4x8d8). It is banned on device: split_commit is off by default, and _subset_fn
+# refuses a device compile unless this explicit opt-in is set.
+CSUBH_OPT_IN_ENV = "SPYRE_DFLASH_FOREST_ALLOW_CSUBH"
 SPLIT_STATS = dict(single=0, split=0, units_saved=0)
 SEAT_WIDTHS: set = set()  # every drafter width W a re-seat used (one drafter graph set per W)
 
@@ -661,6 +740,9 @@ _SUBSET_FNS: dict = {}
 def _subset_fn(device, tag):
     if device.type == "cpu":
         return commit_subset_graph
+    if os.environ.get(CSUBH_OPT_IN_ENV, "0") != "1":
+        raise RuntimeError(f"forest:{tag}: the picked-subset commit (csubH*) is banned on device (wrong numerics on "
+                           f"the card, 2026-12-16); keep {SPLIT_COMMIT_ENV}=0, or set {CSUBH_OPT_IN_ENV}=1 to opt in")
     fn = _SUBSET_FNS.get(tag)
     if fn is None:
         from sglang_spyre_backend import spyre_selftest
@@ -707,12 +789,12 @@ def commit_subset(dp, reqs, steps):
 def split_commit(dp, reqs, steps):
     """``DeltaPending.commit_rows`` with a per-request depth split (:func:`commit_choice`): the forest graph commits
     the short paths at their small depth bucket, and :func:`commit_subset` commits the long paths. Bit-equal to
-    ``commit_rows`` (same state-update math, exact one-hot row picks). ``SPYRE_DFLASH_FOREST_SPLIT_COMMIT=0``: one
-    graph."""
+    ``commit_rows`` (same state-update math, exact one-hot row picks). Off by default (one graph); opt in with
+    ``SPYRE_DFLASH_FOREST_SPLIT_COMMIT=1`` (on device it also needs ``SPYRE_DFLASH_FOREST_ALLOW_CSUBH=1``)."""
+    if os.environ.get(SPLIT_COMMIT_ENV, "0") != "1" or not reqs:
+        return dp.commit_rows(reqs, steps)
     plan = dp.plan
     lens = [len(plan.path(r, s)) for r, s in zip(reqs, steps)]
-    if os.environ.get(SPLIT_COMMIT_ENV, "1") != "1" or not reqs:
-        return dp.commit_rows(reqs, steps)
     d, longs = commit_choice(lens, plan.nreq)
     if not longs:
         SPLIT_STATS["single"] += 1
@@ -957,6 +1039,7 @@ def forest_worker_cls(base):
             if self.n_nodes != self.block_size:
                 raise ValueError(f"forest: {self.n_nodes} tree nodes must fill the block's {self.block_size} verify rows")
             self.k_use = int(os.environ.get(K_USE_ENV, "4"))
+            self._shape_policy = ShapePolicy(self.k_use) if os.environ.get(SHAPE_POLICY_ENV, "0") == "1" else None
             self.tree_n = 0  # the bs1 E2 round (SPYRE_DFLASH_TREE) is the base's; the forest runs upstream's body
             self.draft_model_runner = _ForestDraftRunner(self)
             self._hist = {}  # rid -> host fp32 [m, taps * H]: every committed tap row of the request
@@ -1131,7 +1214,8 @@ def forest_worker_cls(base):
             # them); "late" counts rounds where the hook did not fire (then they launch here, before the verify)
             d._after_head_d2h = (lambda: shadow_flush("hook")) if shadow_enabled() else None
             tokens, parents, depth = split_draft(
-                d, rank, world, anchors, pending, embeds, n=self.n_nodes, k_use=self.k_use, slot_rows=slot_rows,
+                d, rank, world, anchors, pending, embeds, n=self.n_nodes,
+                k_use=self._shape_policy.choose() if self._shape_policy is not None else self.k_use, slot_rows=slot_rows,
                 gather_float=gf, gather_int=gi, ctx=dict(rids=rids, prefix=prefix), timing=self._timing,
                 rows_bucket=request_bucket(len(rids)))
             if shadow_pending():
@@ -1181,6 +1265,9 @@ def forest_worker_cls(base):
             st["rounds"] += 1
             st["requests"] += bs
             st["accepted"] += int(accept.sum())
+            if self._shape_policy is not None:
+                self._shape_policy.observe(int(accept.sum()), bs)
+                st["shape_policy"] = self._shape_policy.stats()
             dev = self.device
             return (accept.to(dev), commit_lens.to(dev), bonus.to(dev), out_tokens.to(dev), None)
 
@@ -1294,7 +1381,7 @@ def forest_worker_cls(base):
 
 __all__ = [
     "SHADOW_STATS", "forget_slots", "shadow_enabled", "shadow_flush", "shadow_pending",
-    "VerifyArgmax", "agreed_freeze", "commit_choice", "commit_subset", "commit_subset_graph", "pick_rows_graph", "split_commit", "assign_slots", "request_bucket", "check_parent_first", "commit_tokens", "contiguous_slots", "enabled", "forest_worker_cls", "install_gdn_forest", "kv_moves",
+    "ShapePolicy", "VerifyArgmax", "agreed_freeze", "commit_choice", "commit_subset", "commit_subset_graph", "pick_rows_graph", "split_commit", "assign_slots", "request_bucket", "check_parent_first", "commit_tokens", "contiguous_slots", "enabled", "forest_worker_cls", "install_gdn_forest", "kv_moves",
     "move_width", "pack_trees", "retrieve_tables", "split_draft", "split_ranges", "tree_accept", "tree_mask",
     "unpack_trees",
 ]

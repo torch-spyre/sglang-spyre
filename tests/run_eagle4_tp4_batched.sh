@@ -33,6 +33,7 @@ fi
 echo "run_eagle4_tp4_batched: TAG=$TAG BS=${BS:-1,4,8} NEW=${NEW:-128} HCFG=$HCFG REF=$REF $(env | grep -E '^SPYRE_' | grep -v ROUND_LOG | sort | tr '\n' ' ')"
 EXTRA=""; [ "${NOSPEC:-0}" = 1 ] && EXTRA="--no-spec"
 [ "${LOGPROBS:-0}" = 1 ] && EXTRA="$EXTRA --logprobs"
+[ -n "${BENCH:-}" ] && EXTRA="$EXTRA --bench $BENCH"  # realistic / realistic16 (rotating waves)
 timeout ${TMO:-14400} $PY tests/eagle4_batched_bench.py --tp-size 4 --batch-sizes ${BS:-1,4,8} \
   --max-new-tokens ${NEW:-128} --waves ${WAVES:-2} --context-length 2048 --cases ${CASES:-5} \
   --draft-tokens ${DT:-16} --steps ${STEPS:-12} --topk ${TOPK:-4} \
