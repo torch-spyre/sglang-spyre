@@ -20,7 +20,7 @@ In SGLang terms:
 ```bash
 python -m sglang.launch_server --model-path Qwen/Qwen3-8B --revision b968826d9c46dd6066d109eabc6255188de91218 \
   --device cpu --attention-backend spyre_paged --dtype float16 --context-length 512 --disable-radix-cache \
-  --disable-cuda-graph --disable-overlap-schedule --tp-size 1 \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph --disable-overlap-schedule --tp-size 1 \
   --speculative-algorithm DFLASH --speculative-draft-model-path UIUC-SSAIL/Qwen3-8B-XPress-b16 \
   --speculative-draft-model-revision f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5 --speculative-num-draft-tokens 16
 ```
