@@ -987,6 +987,27 @@ class VerifyArgmax:
     def finish_deferred_gather(self, logits):
         raise RuntimeError("forest device argmax: this verify needed real logits (it should have kept the path)")
 
+    def materialize_deferred_logits(self, logits_output):  # SGLang 1.0.1's name for the finishing gather
+        return self.finish_deferred_gather(logits_output.next_token_logits)
+
+    # -- SGLang 1.0.1: the worker reads a deferred shard from next_token_logits_layout (kind "vocab") ------------
+    def install_layout(self) -> None:
+        """Around the verify only: the model's processor tags the ``[rows, 1]`` placeholder as a deferred vocab
+        shard (its own ``is_deferred_shard`` / ``_deferred_vocab_layout``), so DFlashWorkerV2's verify reads the ids
+        through :meth:`deferred_argmax` instead of the placeholder logits. 0.5.x asked this object directly."""
+        from sglang.srt.layers.logits_layout import LogitsLayout
+
+        lp = self.lp
+        if getattr(lp, "sharded_verify", False):  # upstream's own shard path skips _get_logits: no ids here
+            raise RuntimeError("forest device argmax: the target's logits processor runs sharded_verify")
+        lp.is_deferred_shard = self.is_deferred_shard
+        lp._deferred_vocab_layout = lambda logits: LogitsLayout(kind="vocab", group="tp",
+                                                                valid_vocab_size=getattr(lp, "valid_vocab_size", None))
+
+    def uninstall_layout(self) -> None:
+        for name in ("is_deferred_shard", "_deferred_vocab_layout"):
+            self.lp.__dict__.pop(name, None)
+
 
 def verify_argmax_for(model) -> Optional[VerifyArgmax]:
     """The :class:`VerifyArgmax` of ``model``'s DeviceLMHead (``SPYRE_DEVICE_LM_HEAD=1``), or None."""
@@ -1118,6 +1139,7 @@ def forest_worker_cls(base):
             if va is not None:
                 va.original, va.ids = va.lp._get_logits, None
                 va.lp._get_logits = va.get_logits
+                va.install_layout()
                 self._target_logits_processor = va
             try:
                 # SPYRE_DFLASH_TORCH_PROF window (delta_lander 2026-11-26): profiling.dflash_round counts forest rounds
@@ -1130,6 +1152,7 @@ def forest_worker_cls(base):
                 up.DFlashVerifyInput = original
                 if va is not None:
                     va.lp._get_logits = va.original
+                    va.uninstall_layout()
                     va.ids = None
                     self._target_logits_processor = None
 
@@ -1138,16 +1161,9 @@ def forest_worker_cls(base):
             head, or the round needs real logits)."""
             if os.environ.get(DEVICE_ARGMAX_ENV, "0") != "1":
                 return None
-            # SGLang 1.0.1 reads a deferred verify shard through next_token_logits_layout (kind "vocab") and
-            # materialize_deferred_logits, not 0.5.x's is_deferred_shard / finish_deferred_gather that VerifyArgmax
-            # answers; until VerifyArgmax speaks the new layout the round keeps the full-logits path (exact, slower).
-            if not getattr(self, "_warned_argmax_101", False):
-                self._warned_argmax_101 = True
-                logger.warning("Spyre DFLASH forest: %s=1 is not ported to SGLang 1.0.1 yet; the verify keeps the "
-                               "full logits", DEVICE_ARGMAX_ENV)
-            return None
             self._selector_sample = None
-            if not self._can_skip_verify_logits(batch, batch.sampling_info):
+            # SGLang 1.0.1 decides on the bound VerifyStep, which reads only its ``batch`` (0.5.x: batch, info).
+            if not self._can_skip_verify_logits(SimpleNamespace(batch=batch)):
                 return None
             va = verify_argmax_for(self.target_worker.model_runner.model)
             if va is not None:

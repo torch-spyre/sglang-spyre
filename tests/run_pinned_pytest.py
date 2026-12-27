@@ -5,16 +5,19 @@ before running pytest. Test-harness only."""
 import os
 import sys
 
-import sglang.srt.utils.common as common  # noqa: E402
+import sglang.srt.utils as sgl_utils  # noqa: E402
 
+# SGLang 1.0.1 moved these helpers to utils.device and renamed the probe get_physical_cpus_by_numa_or_block
+# (0.5.23: utils.common.get_physical_cpus_by_numa).
+common = sys.modules[sgl_utils.get_cpu_ids_by_node.__module__]
+probe = next(n for n in ("get_physical_cpus_by_numa_or_block", "get_physical_cpus_by_numa") if hasattr(common, n))
 cpus = sorted(os.sched_getaffinity(0))
-common.get_physical_cpus_by_numa = lambda: {0: cpus}
+setattr(common, probe, lambda: {0: cpus})
 try:
     import sglang.srt.utils.numa_utils as nu
 
-    for name in ("get_physical_cpus_by_numa",):
-        if hasattr(nu, name):
-            setattr(nu, name, common.get_physical_cpus_by_numa)
+    if hasattr(nu, probe):
+        setattr(nu, probe, getattr(common, probe))
     if hasattr(nu, "get_cpu_ids_by_node"):
         nu.get_cpu_ids_by_node = common.get_cpu_ids_by_node
 except ImportError:
