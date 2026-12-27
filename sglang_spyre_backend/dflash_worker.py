@@ -369,7 +369,8 @@ def spyre_dflash_worker_cls():
 
             self._sampling_lm_head = unwrap_lora_layer(target_worker.model_runner.model.lm_head)
             self._draft_sampler = _Sampler(self.device)
-            self.draft_model = SimpleNamespace(is_nemotron_35_draft=False, lilicorr=None, block_size=self.block_size)
+            self.draft_model = SimpleNamespace(is_nemotron_35_draft=False, lilicorr=None, block_size=self.block_size,
+                                               shift_label=False)
             self.selector = True  # a selector draft: the worker reads _draft_sampler.out
             self._selector_sampling_enabled = False  # greedy: sampled requests fall back with sglang's warning
             self.lilicorr = None
@@ -424,7 +425,8 @@ def spyre_dflash_worker_cls():
         def spec_v2_attn_backends(self):
             return (self._target_worker.model_runner.attn_backend,)
 
-        def alloc_memory_pool(self, memory_pool_config=None, req_to_token_pool=None, token_to_kv_pool_allocator=None):
+        def alloc_memory_pool(self, memory_pool_config=None, req_to_token_pool=None, token_to_kv_pool_allocator=None,
+                              sampling_params_pool=None):
             pass
 
         def init_attention_backends(self):

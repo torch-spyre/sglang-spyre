@@ -174,7 +174,7 @@ class Reference:
             self.model = DFlash2DraftModel(cfg).float()
             self.model.load_weights(list(sd.items()))
             self.model.set_block_size(block)
-            self.model.lm_head = SimpleNamespace(weight=lm_head, org_vocab_size=lm_head.shape[0],
+            self.model.lm_head = SimpleNamespace(weight=lm_head, org_vocab_size=lm_head.shape[0], tp_size=1,
                                                  quant_method=None)
         self.attns = []
         for layer in self.model.layers:
@@ -210,7 +210,8 @@ class Reference:
             out = self.model(ids, positions, fb, input_embeds=self.embed[ids])
             hidden = out.hidden_states.view(1, B, -1)
             pred = hidden[:, 1:]
-            cand, scores = _selector_lattice(self.model, pred, torch.tensor([anchor]))
+            # SGLang 1.0.1: the lattice takes the whole block and drops the anchor row itself (_draft_rows).
+            cand, scores = _selector_lattice(self.model, hidden, torch.tensor([anchor]))
             sel = self.model.candidate_selector
             tokens, _ = sel.sample_path(candidate_ids=cand, scores=scores, uniforms=torch.rand(1, B - 1),
                                         temperatures=torch.ones(1), greedy_mask=torch.ones(1, dtype=torch.bool))
