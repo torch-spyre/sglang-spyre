@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_hf_adapters_generation_execution import (
+    CAUSAL_FAMILIES,
+    COMPOSITE_FAMILIES,
     GENERATION_FAMILIES,
     ReferenceBackend,
     args,
@@ -63,7 +65,7 @@ def sglang_context(tmp_path_factory):
     reset_context()
 
 
-@pytest.mark.parametrize("family", GENERATION_FAMILIES)
+@pytest.mark.parametrize("family", CAUSAL_FAMILIES)
 @pytest.mark.parametrize("tie_word_embeddings", [True, False], ids=["tied", "untied"])
 @torch.no_grad()
 def test_checkpoint_loading_and_real_radix_binding(
@@ -83,15 +85,45 @@ def test_checkpoint_loading_and_real_radix_binding(
     expected = original(ids).logits[0]
     original.save_pretrained(tmp_path)
     config = AutoConfig.from_pretrained(tmp_path)
-    wrapper = hf_adapters_transformers.TransformersForCausalLM(config).eval()
-    assert wrapper.model.config._attn_implementation == (
+    if family == "granite4_vision":
+        from sglang.srt.configs.update_config import update_intermediate_size
+
+        # SGLang pads the SigLIP MLP even though the HF loader needs its real width.
+        update_intermediate_size(config.vision_config, "intermediate_size", 32)
+        assert (
+            config.vision_config.intermediate_size
+            != original.config.vision_config.intermediate_size
+        )
+    if family in COMPOSITE_FAMILIES:
+        # Older checkpoints advertise custom classes even after HF adds support.
+        config.auto_map = {"AutoModel": "modeling.UnavailableModel"}
+    wrapper_cls = (
+        hf_adapters_transformers.TransformersMultiModalForCausalLM
+        if family in COMPOSITE_FAMILIES
+        else hf_adapters_transformers.TransformersForCausalLM
+    )
+    wrapper = wrapper_cls(config).eval()
+    assert wrapper.text_config._attn_implementation == (
         "eager" if family == "gpt_neo" else "sglang"
     )
     assert isinstance(wrapper.model.get_input_embeddings(), nn.Embedding)
     assert not any(isinstance(m, LinearBase) for m in wrapper.model.modules())
     assert wrapper.attention_instances == {}
-    loaded = wrapper.load_weights(load_file(tmp_path / "model.safetensors").items())
+    weights = load_file(tmp_path / "model.safetensors")
+    if family in COMPOSITE_FAMILIES and tie_word_embeddings:
+        # Exercise both the current in-memory and published checkpoint layouts.
+        weights = original.state_dict()
+        if family == "granite4_vision":
+            weights = {
+                k.replace("model.vision_tower.", "model.vision_tower.vision_model."): v
+                for k, v in weights.items()
+            }
+    loaded = wrapper.load_weights(weights.items())
     assert loaded
+    if family in COMPOSITE_FAMILIES:
+        torch.testing.assert_close(
+            wrapper.model.state_dict(), original.model.state_dict()
+        )
     torch.testing.assert_close(
         wrapper.model.get_input_embeddings().weight,
         original.get_input_embeddings().weight,
@@ -100,7 +132,7 @@ def test_checkpoint_loading_and_real_radix_binding(
         wrapper.lm_head.weight is wrapper.model.get_input_embeddings().weight
     ) is tie_word_embeddings
     torch.testing.assert_close(
-        wrapper.lm_head.weight[: config.vocab_size],
+        wrapper.lm_head.weight[: config.get_text_config().vocab_size],
         original.get_output_embeddings().weight,
     )
     with pytest.raises(ValueError, match="Reloading"):
@@ -119,9 +151,30 @@ def test_checkpoint_loading_and_real_radix_binding(
         prepared.runtime.logits_scale or 1.0
     )
     torch.testing.assert_close(
-        actual[:, : config.vocab_size], expected, atol=3e-5, rtol=3e-4
+        actual[:, : config.get_text_config().vocab_size], expected, atol=3e-5, rtol=3e-4
     )
     assert not wrapper._can_torch_compile
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["lm_head.weight", "model.language_model.norm.weight", "model.vision_tower."],
+)
+def test_incomplete_composite_checkpoint_is_rejected(
+    cpu_adapters, monkeypatch, missing
+):
+    from sglang_spyre_backend import hf_adapters_transformers
+
+    monkeypatch.setattr(hf_adapters_transformers, "get_server_args", lambda: args())
+    original = make_model("mistral3", tie_word_embeddings=False)
+    weights = original.state_dict()
+    del weights[next(k for k in weights if k.startswith(missing))]
+    wrapper = hf_adapters_transformers.TransformersMultiModalForCausalLM(
+        original.config
+    ).eval()
+    with pytest.raises(ValueError, match="Missing checkpoint weights"):
+        wrapper.load_weights(weights.items())
+    assert not wrapper._adapter_loaded
 
 
 def test_native_wrapper_keeps_module_replacements(monkeypatch):
@@ -154,6 +207,55 @@ def test_native_wrapper_keeps_module_replacements(monkeypatch):
     assert any(isinstance(m, LinearBase) for m in wrapper.model.modules())
     assert len(wrapper.attention_instances) == 2
     assert wrapper._can_torch_compile
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_adapter_multimodal_defaults(enabled):
+    from sglang_spyre_backend.platform import SpyreSRTPlatform
+
+    platform = SpyreSRTPlatform.__new__(SpyreSRTPlatform)
+    native = args(
+        disable_cuda_graph=True,
+        enable_multimodal=enabled,
+        json_model_override_args="{}",
+    )
+    platform.apply_server_args_defaults(native)
+    assert native.enable_multimodal is enabled
+    adapter = args(disable_cuda_graph=True, enable_multimodal=enabled)
+    if enabled:
+        with pytest.raises(ValueError, match="text inputs only"):
+            platform.apply_server_args_defaults(adapter)
+    else:
+        platform.apply_server_args_defaults(adapter)
+        assert adapter.enable_multimodal is False
+
+
+@pytest.mark.parametrize("family", COMPOSITE_FAMILIES)
+def test_text_only_adapter_dispatch(family, monkeypatch):
+    from sglang.srt.model_loader.utils import _get_transformers_backend_arch
+    from sglang.srt.models.registry import ModelRegistry
+
+    from sglang_spyre_backend import hf_adapters_transformers
+    from sglang_spyre_backend.hf_adapters import validate_config
+
+    model = make_model(family)
+    config = model.config
+    architectures = [type(model).__name__]
+    runner = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.get_text_config(),
+        is_generation=True,
+        is_multimodal=False,
+    )
+    validate_config(args(), runner)
+    monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
+    hf_adapters_transformers.install()
+    arch = _get_transformers_backend_arch(runner, architectures)
+    wrapper, _ = ModelRegistry.resolve_model_cls([arch])
+    assert wrapper is hf_adapters_transformers.TransformersMultiModalForCausalLM
+    runner.is_multimodal = True
+    with pytest.raises(ValueError):
+        validate_config(args(), runner)
 
 
 def test_registry_install_is_idempotent(monkeypatch):

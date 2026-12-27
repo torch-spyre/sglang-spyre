@@ -116,6 +116,14 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
             from sglang_spyre_backend.encoder import apply_encoder_server_defaults
 
             apply_encoder_server_defaults(server_args)
+        elif getattr(server_args, "json_model_override_args", None):
+            from sglang_spyre_backend.hf_adapters import uses_hf_adapters
+
+            if uses_hf_adapters(server_args):
+                if server_args.enable_multimodal is True:
+                    raise ValueError("hf_adapters generation supports text inputs only")
+                if server_args.enable_multimodal is None:
+                    server_args.enable_multimodal = False
 
         # The synchronized paged backend is the production-comparable path.
         if getattr(server_args, "attention_backend", None) is None:

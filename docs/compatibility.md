@@ -8,14 +8,14 @@ The exact machine-readable baseline is in [`compatibility.toml`](../compatibilit
 | torch-spyre | `cab4721d4a3ff111338cc3edce0d495edb979012` |
 | vLLM (spyre-inference's reference leg) | `0.33.0` (`4ba787ec9959e566d3b587a796dff07673324da5`) |
 | PyTorch / torchvision | `2.14.1` (CPU build) / `0.29.1` |
-| Transformers / tokenizers | `5.23.0` / `0.23.2` |
+| Transformers / tokenizers | `5.26.0` / `0.23.3` |
 | SGLang | `0.5.23` (`297e54fd105e974cdf401e5b4d20253a22c16f90`), installed `--no-deps` |
 | Spyre system RPMs | bundle `main_snap_2026_11_11_09`, [`spyre-rpms.lock`](../spyre-rpms.lock) |
 | Python | 3.12 |
 
-These are the versions the Spyre dev pods run (read from the venv's pip metadata).
+The HF adapters extra tracks `main`. The resolved commit is in `uv.lock`.
 spyre-inference pins torch 2.14.1 and caps transformers below 5.17; SGLang 0.5.23
-pins transformers 5.19.0. This backend runs transformers 5.23.0 through the
+pins transformers 5.19.0. This backend runs transformers 5.26.0 through the
 `[tool.uv] override-dependencies` in `pyproject.toml`, and SGLang is installed with
 `--no-deps` because its CUDA-side torch pins conflict with the CPU torch build.
 `spyre-rpms.lock` is spyre-inference's generated lock for the same bundle, copied
