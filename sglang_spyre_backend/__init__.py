@@ -266,6 +266,15 @@ def activate():
             ready_attr="SpeculativeAlgorithm",
         )
 
+        # SGLang 1.0.1 looks up the draft model's class at scheduler start; the Spyre-only XPress drafter
+        # architectures get placeholder classes once the registry has loaded its own models.
+        _install_when_imported(
+            "sglang.srt.models.registry",
+            "sglang_spyre_backend.xpress_spyre",
+            "register_draft_architectures",
+            ready_attr="ModelRegistry",
+        )
+
         # TP collectives + spyreccl process groups. The scheduler builds its groups
         # (scheduler.py -> bootstrap.init_parallel_runtime) before it imports
         # model_runner, whose import is what runs init_backend(), so this must be

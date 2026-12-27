@@ -51,6 +51,22 @@ TOPC_ENV = "SPYRE_XPRESS_TOPC"  # SGLang has no --speculative-config field for i
 # --------------------------------------------------------------------------- config / weights
 
 
+def register_draft_architectures() -> None:
+    """SGLang 1.0.1 resolves the draft model's class at scheduler start (``resolve_role_shared_experts``), before
+    any worker exists. The XPress drafter is built by the Spyre DFlash worker, never by SGLang's loader, so its
+    architectures get placeholder classes that only answer that lookup (idempotent)."""
+    from sglang.srt.models.registry import ModelRegistry
+
+    for name in sorted(XPRESS_ARCHITECTURES):
+        if name in ModelRegistry.models:
+            continue
+
+        def __init__(self, *args, _name=name, **kwargs):
+            raise RuntimeError(f"{_name} is built by the Spyre DFlash worker (SPYRE_DFLASH=1), not SGLang's loader")
+
+        ModelRegistry.models[name] = type(name, (torch.nn.Module,), {"__init__": __init__, "_spyre_placeholder": True})
+
+
 def is_xpress(hf: dict) -> bool:
     return bool(set(hf.get("architectures") or []) & XPRESS_ARCHITECTURES)
 
