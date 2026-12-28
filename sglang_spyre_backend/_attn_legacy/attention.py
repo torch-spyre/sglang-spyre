@@ -49,6 +49,14 @@ logger = logging.getLogger(__name__)
 # SGLang reserves page 0 for padded tokens' dummy writes (PagedTokenToKVPoolAllocator
 # .clear), the same role vLLM's null block plays for spyre-inference.
 _NULL_SLOT = 0
+# The KV pages' dtype (spyre-inference keeps the cache in the model dtype).
+PAGE_DTYPE = torch.float16
+
+
+def allocate_layer_pages(num_pages: int, num_kv_heads: int, block_size: int, head_size: int, device) -> SpyrePagedKVCache:
+    """One layer's zeroed head-major K/V pages, in the layout this path's kernels read (the KV pool allocates its
+    pages through this)."""
+    return SpyreHeadMajorAttention.allocate_pages(num_pages, num_kv_heads, block_size, head_size, PAGE_DTYPE, device)
 
 
 def envs_traced_kv() -> bool:
@@ -141,7 +149,9 @@ class SpyreAttentionBackend(AttentionBackend):
         self._max_model_len = max_model_len
         # Constant for the run so the kernels never see the graph's token count;
         # +1 keeps every gather a strict subset (torch-spyre#4033).
-        self.staging_rows = max(self.max_num_batched_tokens, self.max_num_seqs) + 1
+        from sglang_spyre_backend.kv_on_card import staging_rows
+
+        self.staging_rows = staging_rows(server_args, max_model_len)  # the KV plan reserves the same rows
         # Speculative verify runs N query rows per request: record N as its own
         # query bucket instead of padding it to the prefill bucket. The EAGLE-4
         # harness verifies at several widths (bs1: 16, 8, 1), each its own bucket.
@@ -367,18 +377,30 @@ class SpyreAttentionBackend(AttentionBackend):
                 logits_soft_cap=float(getattr(layer, "logit_cap", 0.0) or 0.0),
                 model_dtype=self.model_dtype,
             )
-            self._kv_caches[layer.layer_id] = SpyreHeadMajorAttention.allocate_pages(
-                self.num_pages,
-                spec.num_kv_heads,
-                self.block_size,
-                spec.head_size,
-                self.model_dtype,
-                self.device,
-            )
+            self._kv_caches[layer.layer_id] = self._layer_pages(layer, spec)
             impl.staging_buffers(self.device)
             self._impls[layer.layer_id] = impl
             self._maybe_record(layer, impl, spec)
         return impl
+
+    def _layer_pages(self, layer, spec: GroupSpec) -> SpyrePagedKVCache:
+        """The layer's pages: the KV pool's own when it holds them on the card (kv_on_card), else pages of the
+        pool's token count allocated here."""
+        pool = getattr(self, "token_to_kv_pool", None)
+        pool = getattr(pool, "full_kv_pool", pool)
+        if not getattr(pool, "owns_card_pages", False):
+            return SpyreHeadMajorAttention.allocate_pages(
+                self.num_pages, spec.num_kv_heads, self.block_size, spec.head_size, self.model_dtype, self.device
+            )
+        k, v = pool.layer_pages(layer.layer_id)
+        want = (self.num_pages, spec.num_kv_heads, self.block_size, spec.head_size)
+        for t in (k, v):
+            if tuple(t.shape) != want or t.dtype != self.model_dtype or t.device.type != self.device.type:
+                raise RuntimeError(
+                    f"layer {layer.layer_id}: the KV pool's pages are {tuple(t.shape)} {t.dtype} on {t.device}, "
+                    f"the backend reads {want} {self.model_dtype} on {self.device}"
+                )
+        return SpyrePagedKVCache(k, v)
 
     def _maybe_record(self, layer, impl: SpyreHeadMajorAttention, spec: GroupSpec) -> None:
         """Record every attention variant of a group once, at its first layer (#707, #1381)."""

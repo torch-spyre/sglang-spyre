@@ -298,6 +298,7 @@ def spyre_dflash_worker_cls():
                                 f", forced {self.adaptive.force.name}" if self.adaptive.force else "")
             self.speculative_num_draft_tokens = self.block_size
             self._weights = weights
+            self._reserve_card_memory(weights)
             self._drafter: Optional[ds.SpyreDFlash2Drafter] = None
             self._pending: Optional[torch.Tensor] = None  # committed taps not yet in the drafter (host)
             self._req = None  # the request the drafter holds (bs 1)
@@ -898,6 +899,23 @@ def spyre_dflash_worker_cls():
             d.embed = table
             d.mask_row = table[self.dflash_cfg.mask_token_id].clone()
             logger.info("Spyre DFLASH: host token table %s from %s", tuple(table.shape), key)
+
+        def _reserve_card_memory(self, weights) -> None:
+            """The drafter moves its weights to the card and allocates its K/V caches at its first round, after
+            SGLang built the target's KV pool: reserve both in the card KV plan (kv_on_card). An upper bound: fp16
+            weights, every MLP whole (SPYRE_DFLASH_TP_MLP shards them), a batch-1 cache of _max_rows() context rows.
+            Nothing is reserved when the body runs on the host (the drafter follows the target's head there)."""
+            from sglang_spyre_backend import card_kv, device_select, kv_on_card
+
+            if not device_select.body_on_card():
+                return
+            weight_bytes = sum(2 * t.numel() for t in weights.values() if isinstance(t, torch.Tensor))
+            cfg = self.dflash_cfg
+            cap = -(-(self._max_rows() + self.block_size) // 64) * 64
+            kv_heads = max(int(cfg.kv_heads) // max(get_parallel().tp_size, 1), 1)
+            row = card_kv.stick_row_bytes(int(cfg.head_dim), 2)
+            cache_bytes = 2 * int(cfg.layers) * kv_heads * (cap + 64) * row
+            kv_on_card.reserve("DFLASH drafter", weight_bytes + cache_bytes)
 
         def _max_rows(self):
             # Context slots of the drafter's caches: every draft attends over all of them (masked), so not the

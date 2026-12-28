@@ -156,7 +156,13 @@ def _install_post_load_hook() -> None:
         if not adapter_mode:
             # SGLang serves XLM-R; RoBERTa checkpoints share its module tree (spyre-inference roberta.py).
             _encoder.register_roberta_aliases()
+        # The KV cache sized from and allocated on the card (kv_on_card): installed here, where SGLang's
+        # ModelRunner and KVCacheConfigurator are importable (init_backend runs mid-import), before any pool.
+        from sglang_spyre_backend import kv_on_card
+
+        kv_on_card.install()
         result = _orig_load_model(self, *args, **kwargs)
+        kv_on_card.note_loaded(self)
         if adapter_mode:
             if not getattr(self.model, "_hf_adapters", False):
                 raise RuntimeError("HF-adapters Transformers wrapper was not selected")
