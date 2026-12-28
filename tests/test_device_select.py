@@ -70,3 +70,25 @@ def test_platform_defaults_apply_device_select():
     platform.apply_server_args_defaults(args)
     assert (args.device, args.attention_backend, args.sampling_backend) == ("cpu", "spyre_paged", "pytorch")
     assert device_select.body_on_card()
+
+
+def test_cli_plugin_registers_the_spyre_backends():
+    pytest.importorskip("sglang")
+    from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
+
+    from sglang_spyre_backend import launch_server
+
+    launch_server.register_cli()
+    launch_server.register_cli()  # idempotent
+    for name in launch_server.SPYRE_ATTENTION_BACKENDS:
+        assert ATTENTION_BACKEND_CHOICES.count(name) == 1
+
+
+def test_cli_plugin_is_an_entry_point():
+    import pathlib
+    import tomllib
+
+    project = tomllib.loads((pathlib.Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    assert project["entry-points"]["sglang.srt.plugins"] == {
+        "spyre_cli": "sglang_spyre_backend.launch_server:register_cli"
+    }
