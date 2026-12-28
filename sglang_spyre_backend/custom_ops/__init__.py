@@ -174,20 +174,18 @@ def _install_post_load_hook() -> None:
                 self.model, self, torch.device("cpu") if on_host else torch.device("spyre")
             )
             return result
-        # Trigger max-on-Spyre when EITHER:
-        #   (a) the user passed device="spyre" to the engine, OR
-        #   (b) SGLANG_FORCE_DEVICE_SPYRE=1 is set (the "max-on-Spyre while
-        #       SGLang sees device=cpu" workaround — needed because the real
-        #       device=spyre path crashes during model __init__ on tensor
-        #       defaults / rotary inv_freq lowering).
-        # Modes 2/3 with device=cpu and the env var unset are unaffected.
+        # Max-on-Spyre: the body on the card for device="spyre" (the platform hands SGLang device="cpu" and marks
+        # the process, device_select), the deprecated SGLANG_FORCE_DEVICE_SPYRE=1, or a runner whose own device is
+        # "spyre". device="cpu" otherwise runs the body on the host (modes 2/3).
         import os as _os
+
+        from sglang_spyre_backend import device_select
 
         try:
             dev = str(getattr(self, "device", "cpu"))
         except Exception:
             dev = "cpu"
-        force_spyre = _os.environ.get("SGLANG_FORCE_DEVICE_SPYRE") == "1"
+        force_spyre = device_select.body_on_card()
         # Card-free tests: the host half of the body (token buckets, opaque attention) on CPU.
         host_body = _os.environ.get("SGLANG_SPYRE_HOST_BODY") == "1"
         if host_body and not ("spyre" in dev or force_spyre):
