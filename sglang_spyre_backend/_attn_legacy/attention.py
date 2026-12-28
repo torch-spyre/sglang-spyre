@@ -544,6 +544,27 @@ def verify_tree_masks(spec_info, seq_lens: list[int], n: int) -> list | None:
     return out
 
 
+def page_table(
+    req_to_token: torch.Tensor, req_idx: torch.Tensor, seq_lens: torch.Tensor, block_size: int, max_blocks: int
+) -> torch.Tensor:
+    """``[bs, max_blocks]`` int32 page ids of each request's first ``ceil(seq_len / block_size)`` pages (the slot of
+    every block's first token, divided by the page size), page 0 past them: one gather for the batch instead of a
+    slice per request."""
+    bs = int(seq_lens.shape[0])
+    table = torch.zeros(bs, max_blocks, dtype=torch.int32)
+    if bs == 0:
+        return table
+    blocks = (seq_lens.to(torch.int64) + block_size - 1) // block_size
+    width = min(max_blocks, int(blocks.max()))
+    if width <= 0:
+        return table
+    rows = req_to_token.index_select(0, req_idx.to(device=req_to_token.device, dtype=torch.int64))
+    pages = (rows[:, : width * block_size : block_size].to("cpu") // block_size).to(torch.int32)
+    valid = torch.arange(width)[None, :] < blocks[:, None]
+    table[:, :width] = torch.where(valid, pages, 0)
+    return table
+
+
 def build_seq_batch(
     forward_batch: ForwardBatch, req_to_token: torch.Tensor, block_size: int, max_model_len: int
 ) -> SeqBatch:
@@ -589,11 +610,7 @@ def build_seq_batch(
     # builder's padded block counts index real columns; padding is page 0.
     max_blocks = _ceil_to(max_model_len, block_size) // block_size
     req_idx = forward_batch.req_pool_indices.to("cpu")
-    block_table = torch.zeros(bs, max_blocks, dtype=torch.int32)
-    for s in range(bs):
-        n_blocks = _ceil_to(int(seq_lens[s]), block_size) // block_size
-        slots = req_to_token[int(req_idx[s]), : int(seq_lens[s]) : block_size]
-        block_table[s, :n_blocks] = (slots.to("cpu")[:n_blocks] // block_size).to(torch.int32)
+    block_table = page_table(req_to_token, req_idx[:bs], seq_lens, block_size, max_blocks)
     num_tokens = int(query_start_loc[-1])
     slot_mapping = forward_batch.out_cache_loc[:num_tokens].to(device="cpu", dtype=torch.int64)
     return SeqBatch(
