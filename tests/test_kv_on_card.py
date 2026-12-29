@@ -365,3 +365,90 @@ def test_backend_without_a_pool_allocates_its_pages(monkeypatch):
     backend.model_dtype, backend.device = torch.float16, torch.device("cpu")
     pages = backend._layer_pages(_radix(0, 4, 2, 64), SimpleNamespace(num_kv_heads=2, head_size=64))
     assert pages == "pages" and calls == [(3, 2, PAGE, 64, torch.float16, torch.device("cpu"))]
+
+
+def test_pool_gives_no_sglang_buffer_descriptors_for_card_pages(covered, host_pages):
+    """HiCache / host pools / PD staging read SGLang's NHD/HND descriptors to copy KV with its kernels: refused."""
+    from sglang_spyre_backend.memory_pool import CardPagesBufferInfo
+
+    with kv_on_card._building_pool(_runner(_model(_radix(0), _radix(1), _radix(2)))):
+        pool = _pool()
+    assert pool.owns_card_pages
+    for read in (pool.get_device_pool_infos, pool._mha_buffers, pool.get_contiguous_buf_infos):
+        with pytest.raises(NotImplementedError, match="spyre_paged"):
+            read()
+    info = pool._mha_buffer_info()
+    assert isinstance(info, CardPagesBufferInfo) and info.scales is None
+    for field in ("buffers", "validate", "device", "page_size"):
+        with pytest.raises(NotImplementedError, match="spyre_paged"):
+            getattr(info, field)
+
+
+def test_pool_without_card_pages_keeps_sglang_buffer_descriptors(covered, host_pages, monkeypatch):
+    monkeypatch.setattr(kv_on_card, "card_open", lambda: False)
+    with kv_on_card._building_pool(_runner(_model(_radix(0), _radix(1), _radix(2)))):
+        pool = _pool()
+    assert not pool.owns_card_pages
+    (info,) = pool.get_device_pool_infos()
+    assert len(info.buffer_info.buffers.k) == 3
+
+
+def _retraction_worker(pool):
+    runner = SimpleNamespace(
+        mtp_draft_device_pools=None,
+        spec_algorithm=SimpleNamespace(is_dspark=lambda: False),
+        model_config=SimpleNamespace(hf_config=None),
+    )
+    allocator = SimpleNamespace(get_kvcache=lambda: pool)
+    return SimpleNamespace(
+        get_memory_pool=lambda: (None, allocator, None),
+        is_hybrid_swa=False,
+        model_runner=runner,
+        get_tokens_per_layer_info=lambda: (None, None),
+    )
+
+
+@pytest.mark.parametrize(("mode", "backend"), [("null", "cpu_tensor"), ("decode", "host_pool")])
+def test_decode_retraction_backup_resolves_on_card_pages(covered, host_pages, monkeypatch, mode, backend):
+    """SGLang 1.0 resolves the decode-retraction backup at scheduler start from the pool's KV scales.
+
+    Card pages have none, so it resolves as for a plain MHA pool instead of failing on the card page layout. Outside
+    PD decode the backup is never taken: a retracted request frees its pages and is prefilled again. A PD decode
+    server's host_pool backup is refused when its host pool asks for the pages' descriptors.
+    """
+    static_kv_storage = pytest.importorskip(
+        "sglang.srt.mem_cache.static_kv_storage",
+        reason="SGLang < 1.0 resolves the retraction backup without reading the pool's buffer descriptors",
+    )
+    from sglang.srt.mem_cache import kv_cache_builder
+    with kv_on_card._building_pool(_runner(_model(_radix(0), _radix(1), _radix(2)))):
+        pool = _pool()
+    assert pool.owns_card_pages
+    disagg = SimpleNamespace(
+        disaggregation_decode_retraction_backup=None,
+        disaggregation_mode=mode,
+        disaggregation_decode_enable_radix_cache=False,
+        disaggregation_decode_enable_offload_kvcache=False,
+    )
+    memory = SimpleNamespace(enable_unified_memory=False, hicache_ratio=2.0, enable_hierarchical_cache=False)
+    overrides = {}
+    monkeypatch.setattr(kv_cache_builder, "get_disagg", lambda: disagg)
+    monkeypatch.setattr(kv_cache_builder, "get_memory", lambda: memory)
+    monkeypatch.setattr(
+        kv_cache_builder,
+        "get_schedule",
+        lambda: SimpleNamespace(enable_priority_scheduling=False, disable_priority_preemption=False),
+    )
+    monkeypatch.setattr(kv_cache_builder, "get_parallel", lambda: SimpleNamespace(dcp_enabled=False))
+    monkeypatch.setattr(
+        kv_cache_builder, "get_context", lambda: SimpleNamespace(override=lambda src, **kw: overrides.update(kw))
+    )
+    monkeypatch.setattr(kv_cache_builder, "uses_ssm_state", lambda cfg: False)
+    monkeypatch.setattr(kv_cache_builder, "is_hip", lambda: False)
+
+    assert static_kv_storage.has_per_token_kv_scales(pool) is False
+    assert kv_cache_builder.resolve_decode_retraction_backup(tp_worker=_retraction_worker(pool)) == backend
+    assert overrides["disaggregation_decode_retraction_backup"] == backend
+    if backend == "host_pool":
+        with pytest.raises(NotImplementedError, match="spyre_paged"):
+            pool.get_device_pool_infos()
