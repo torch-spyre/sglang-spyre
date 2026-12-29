@@ -103,6 +103,11 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
 
     def apply_server_args_defaults(self, server_args) -> None:
         """Apply Spyre-specific defaults after ServerArgs parsing."""
+        # device="spyre": the body and the KV cache on the card, SGLang's index tensors on the host (device_mode).
+        from sglang_spyre_backend import device_mode
+
+        device_mode.apply_device_default(server_args)
+
         # Disable CUDA graph — Spyre uses eager execution
         if not server_args.disable_cuda_graph:
             server_args.disable_cuda_graph = True
@@ -133,6 +138,14 @@ class SpyreSRTPlatform(SRTPlatform, SpyreDeviceMixin):
         # a power of two and a multiple of the 64-element stick.
         if getattr(server_args, "page_size", None) is None:
             server_args.page_size = 128
+
+        # spyre-inference's default prefill bucket (platform._DEFAULT_PREFILL_BUCKET): prompts prefill in chunks of
+        # 512 tokens. SGLang's own default comes from device memory, here the host's (4,096 to 16,384), which the
+        # card compiles far more slowly and whose attention staging buffers the KV budget would have to reserve.
+        if not getattr(server_args, "is_embedding", False) and (
+            getattr(server_args, "chunked_prefill_size", None) is None
+        ):
+            server_args.chunked_prefill_size = 512
 
         # spyre-inference keeps every layer's KV in one paged cache and applies a
         # layer's sliding window in its attention mask (#1317, #752); this backend
