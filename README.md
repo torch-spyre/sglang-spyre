@@ -46,7 +46,7 @@ import sglang as sgl
 
 engine = sgl.Engine(
     model_path="ibm-granite/granite-3.3-8b-instruct",
-    device="cpu",
+    device="spyre",
     attention_backend="spyre_paged",
     dtype="float16",
     page_size=128,
@@ -64,8 +64,34 @@ print(result["text"])
 engine.shutdown()
 ```
 
-Set `SGLANG_FORCE_DEVICE_SPYRE=1` to place supported model-body operations on
-Spyre while SGLang keeps host-side scheduling tensors on CPU.
+`device="spyre"` (`--device spyre`, also the default when `--device` is not
+given) runs the model body on the card. SGLang's scheduling and index tensors
+stay on the host, so the server reports `device: cpu`. `device="cpu"` with
+`SGLANG_FORCE_DEVICE_SPYRE=1` does the same; that variable is deprecated.
+
+Serve over HTTP with SGLang's own launcher or the plugin's:
+
+```bash
+python -m sglang.launch_server --model-path ibm-granite/granite-3.3-8b-instruct \
+    --device spyre --context-length 2048 --chunked-prefill-size 512
+```
+
+`python -m sglang_spyre_backend.launch_server` takes the same arguments and
+also defaults to `spyre_paged` with `--device cpu`.
+
+### KV cache size
+
+With the `spyre_paged` backend the KV cache lives only on the card, one page
+set per layer, with no host copy. Once the weights (and a speculative draft)
+are loaded, the cache gets the card memory that `mem_fraction_static` allows
+after the weights, the attention staging buffers and any drafter reserve, in
+pages that fit the card's 16 GiB allocation regions. Under tensor parallelism
+every rank uses the smallest rank's count. `--max-total-tokens` caps it. The
+log line `Spyre KV cache: ... pages ... tokens` gives the plan, and startup
+fails with the free memory and the fix when not even two pages fit.
+
+Hybrid linear-attention (Qwen3.5 GDN), MLA, quantized-KV, HF-adapters and
+encoder models keep SGLang's own sizing; set `--max-total-tokens` for them.
 
 ## Supported models
 

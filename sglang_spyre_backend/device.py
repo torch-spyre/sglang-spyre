@@ -87,13 +87,15 @@ class SpyreDeviceMixin(DeviceMixin):
         with comms_env_for_rank(device_id, spyre_tp_size()):
             yield device_id
 
-    def get_device(self, local_rank: int) -> torch.device:
-        return torch.device("spyre", local_rank)
+    def get_device(self, device_id: Optional[int] = None) -> str:
+        """The device string, as SGLang's in-tree ``utils.common.get_device`` returns it: ``--device`` left unset
+        resolves to "spyre" (then ``device_select`` hands SGLang its CPU path with the body on the card)."""
+        return "spyre" if device_id is None else f"spyre:{device_id}"
 
-    def set_device(self, device: torch.device) -> None:
+    def set_device(self, device) -> None:
         # After torch_spyre._autoload(), torch.spyre is the device module.
         if hasattr(torch, "spyre"):
-            torch.spyre.set_device(device.index or 0)
+            torch.spyre.set_device(torch.device(device).index or 0)
 
     def get_device_name(self, device_id: int = 0) -> str:
         return f"IBM Spyre AIU {device_id}"

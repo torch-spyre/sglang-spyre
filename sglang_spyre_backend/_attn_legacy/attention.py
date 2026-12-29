@@ -49,6 +49,14 @@ logger = logging.getLogger(__name__)
 # SGLang reserves page 0 for padded tokens' dummy writes (PagedTokenToKVPoolAllocator
 # .clear), the same role vLLM's null block plays for spyre-inference.
 _NULL_SLOT = 0
+# The KV pages' dtype (spyre-inference keeps the cache in the model dtype).
+PAGE_DTYPE = torch.float16
+
+
+def allocate_layer_pages(num_pages: int, num_kv_heads: int, block_size: int, head_size: int, device) -> SpyrePagedKVCache:
+    """One layer's zeroed head-major K/V pages, in the layout this path's kernels read (the KV pool allocates its
+    pages through this)."""
+    return SpyreHeadMajorAttention.allocate_pages(num_pages, num_kv_heads, block_size, head_size, PAGE_DTYPE, device)
 
 
 def envs_traced_kv() -> bool:
@@ -141,7 +149,9 @@ class SpyreAttentionBackend(AttentionBackend):
         self._max_model_len = max_model_len
         # Constant for the run so the kernels never see the graph's token count;
         # +1 keeps every gather a strict subset (torch-spyre#4033).
-        self.staging_rows = max(self.max_num_batched_tokens, self.max_num_seqs) + 1
+        from sglang_spyre_backend.kv_on_card import staging_rows
+
+        self.staging_rows = staging_rows(server_args, max_model_len)  # the KV plan reserves the same rows
         # Speculative verify runs N query rows per request: record N as its own
         # query bucket instead of padding it to the prefill bucket. The EAGLE-4
         # harness verifies at several widths (bs1: 16, 8, 1), each its own bucket.
@@ -367,18 +377,30 @@ class SpyreAttentionBackend(AttentionBackend):
                 logits_soft_cap=float(getattr(layer, "logit_cap", 0.0) or 0.0),
                 model_dtype=self.model_dtype,
             )
-            self._kv_caches[layer.layer_id] = SpyreHeadMajorAttention.allocate_pages(
-                self.num_pages,
-                spec.num_kv_heads,
-                self.block_size,
-                spec.head_size,
-                self.model_dtype,
-                self.device,
-            )
+            self._kv_caches[layer.layer_id] = self._layer_pages(layer, spec)
             impl.staging_buffers(self.device)
             self._impls[layer.layer_id] = impl
             self._maybe_record(layer, impl, spec)
         return impl
+
+    def _layer_pages(self, layer, spec: GroupSpec) -> SpyrePagedKVCache:
+        """The layer's pages: the KV pool's own when it holds them on the card (kv_on_card), else pages of the
+        pool's token count allocated here."""
+        pool = getattr(self, "token_to_kv_pool", None)
+        pool = getattr(pool, "full_kv_pool", pool)
+        if not getattr(pool, "owns_card_pages", False):
+            return SpyreHeadMajorAttention.allocate_pages(
+                self.num_pages, spec.num_kv_heads, self.block_size, spec.head_size, self.model_dtype, self.device
+            )
+        k, v = pool.layer_pages(layer.layer_id)
+        want = (self.num_pages, spec.num_kv_heads, self.block_size, spec.head_size)
+        for t in (k, v):
+            if tuple(t.shape) != want or t.dtype != self.model_dtype or t.device.type != self.device.type:
+                raise RuntimeError(
+                    f"layer {layer.layer_id}: the KV pool's pages are {tuple(t.shape)} {t.dtype} on {t.device}, "
+                    f"the backend reads {want} {self.model_dtype} on {self.device}"
+                )
+        return SpyrePagedKVCache(k, v)
 
     def _maybe_record(self, layer, impl: SpyreHeadMajorAttention, spec: GroupSpec) -> None:
         """Record every attention variant of a group once, at its first layer (#707, #1381)."""
@@ -522,6 +544,27 @@ def verify_tree_masks(spec_info, seq_lens: list[int], n: int) -> list | None:
     return out
 
 
+def page_table(
+    req_to_token: torch.Tensor, req_idx: torch.Tensor, seq_lens: torch.Tensor, block_size: int, max_blocks: int
+) -> torch.Tensor:
+    """``[bs, max_blocks]`` int32 page ids of each request's first ``ceil(seq_len / block_size)`` pages (the slot of
+    every block's first token, divided by the page size), page 0 past them: one gather for the batch instead of a
+    slice per request."""
+    bs = int(seq_lens.shape[0])
+    table = torch.zeros(bs, max_blocks, dtype=torch.int32)
+    if bs == 0:
+        return table
+    blocks = (seq_lens.to(torch.int64) + block_size - 1) // block_size
+    width = min(max_blocks, int(blocks.max()))
+    if width <= 0:
+        return table
+    rows = req_to_token.index_select(0, req_idx.to(device=req_to_token.device, dtype=torch.int64))
+    pages = (rows[:, : width * block_size : block_size].to("cpu") // block_size).to(torch.int32)
+    valid = torch.arange(width)[None, :] < blocks[:, None]
+    table[:, :width] = torch.where(valid, pages, 0)
+    return table
+
+
 def build_seq_batch(
     forward_batch: ForwardBatch, req_to_token: torch.Tensor, block_size: int, max_model_len: int
 ) -> SeqBatch:
@@ -567,11 +610,7 @@ def build_seq_batch(
     # builder's padded block counts index real columns; padding is page 0.
     max_blocks = _ceil_to(max_model_len, block_size) // block_size
     req_idx = forward_batch.req_pool_indices.to("cpu")
-    block_table = torch.zeros(bs, max_blocks, dtype=torch.int32)
-    for s in range(bs):
-        n_blocks = _ceil_to(int(seq_lens[s]), block_size) // block_size
-        slots = req_to_token[int(req_idx[s]), : int(seq_lens[s]) : block_size]
-        block_table[s, :n_blocks] = (slots.to("cpu")[:n_blocks] // block_size).to(torch.int32)
+    block_table = page_table(req_to_token, req_idx[:bs], seq_lens, block_size, max_blocks)
     num_tokens = int(query_start_loc[-1])
     slot_mapping = forward_batch.out_cache_loc[:num_tokens].to(device="cpu", dtype=torch.int64)
     return SeqBatch(
