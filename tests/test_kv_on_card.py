@@ -318,6 +318,32 @@ def test_install_wraps_sglang_once(monkeypatch):
     assert ModelRunner.alloc_memory_pool is wrapped
 
 
+def test_card_config_has_the_shape_sglang_unpacks(covered, monkeypatch):
+    """SGLang 1.0 unpacks ``config, sparse_kv_hbm_sizing``; 0.5.23 takes the config alone."""
+    import inspect
+
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+    original = KVCacheConfigurator._resolve_memory_pool_config
+    pair = "config, sparse_kv_hbm_sizing = self._resolve_memory_pool_config" in inspect.getsource(
+        KVCacheConfigurator
+    )
+    assert kv_on_card.returns_sparse_sizing(original) == pair
+    monkeypatch.setattr(KVCacheConfigurator, "_resolve_memory_pool_config", original)
+    monkeypatch.setattr(kv_on_card, "_installed", [False])
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+    monkeypatch.setattr(ModelRunner, "alloc_memory_pool", ModelRunner.alloc_memory_pool)
+    kv_on_card.install()
+    config = SimpleNamespace(max_total_num_tokens=640)
+    runner = _runner(_model(_radix(0)))
+    monkeypatch.setattr(kv_on_card, "_resolve_from_card", lambda kvc, r: config)
+    monkeypatch.setattr(kv_on_card, "_building", [(runner, {0: None})])
+    kvc = SimpleNamespace(model=runner.model, is_draft_worker=False)
+    out = KVCacheConfigurator._resolve_memory_pool_config(kvc, 0)
+    assert out == ((config, None) if pair else config)
+
+
 def test_install_leaves_a_runner_without_the_pool_seams(monkeypatch):
     import sys
 

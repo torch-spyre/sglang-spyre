@@ -325,6 +325,13 @@ def _resolve_from_card(kvc, runner):
     return config
 
 
+def returns_sparse_sizing(resolve) -> bool:
+    """Whether SGLang's ``_resolve_memory_pool_config`` returns ``(config, sparse_kv_hbm_sizing)`` (SGLang 1.0)
+    rather than the config alone (0.5.23)."""
+    annotation = getattr(resolve, "__annotations__", {}).get("return", "")
+    return str(annotation).replace(" ", "").lower().startswith("tuple[")
+
+
 def install() -> None:
     """Wrap ``ModelRunner.alloc_memory_pool`` and ``KVCacheConfigurator._resolve_memory_pool_config``.
     Idempotent; called by the load hook (``custom_ops``) at the first model load of a worker."""
@@ -345,11 +352,15 @@ def install() -> None:
         with _building_pool(self):
             return original_alloc(self, *args, **kwargs)
 
+    pair = returns_sparse_sizing(original_resolve)
+
     def _resolve_memory_pool_config(self, pre_model_load_memory):
         current = building()
         if current is None or current[0].model is not self.model or self.is_draft_worker:
             return original_resolve(self, pre_model_load_memory)
-        return _resolve_from_card(self, current[0])
+        config = _resolve_from_card(self, current[0])
+        # No fused sparse-KV allocation on the card.
+        return (config, None) if pair else config
 
     ModelRunner.alloc_memory_pool = alloc_memory_pool
     KVCacheConfigurator._resolve_memory_pool_config = _resolve_memory_pool_config
