@@ -73,8 +73,12 @@ def model_forward(self, input_ids, positions, forward_batch, input_embeds=None, 
             or getattr(self, "layers_to_capture", None)):
         return self._sglang_forward(input_ids, positions, forward_batch, input_embeds=input_embeds,
                                     per_layer_inputs=per_layer_inputs, pp_proxy_tensors=pp_proxy_tensors, **kwargs)
-    if input_ids is not None:
+    # SGLang 1.0.1: given embeddings are kept (the ids still feed the per-layer table).
+    if input_embeds is None:
+        if input_ids is None:
+            raise ValueError("input_ids or input_embeds is required")
         input_embeds = self.embed_tokens(input_ids)
+    if per_layer_inputs is None and input_ids is not None:
         per_layer_inputs = self.get_per_layer_inputs(input_ids)
     per_layer_inputs = self.project_per_layer_inputs(input_embeds, per_layer_inputs)
     hidden_states = input_embeds

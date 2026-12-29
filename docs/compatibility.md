@@ -9,15 +9,18 @@ The exact machine-readable baseline is in [`compatibility.toml`](../compatibilit
 | vLLM (spyre-inference's reference leg) | `0.33.0` (`4ba787ec9959e566d3b587a796dff07673324da5`) |
 | PyTorch / torchvision | `2.14.1` (CPU build) / `0.29.1` |
 | Transformers / tokenizers | `5.26.0` / `0.23.3` |
-| SGLang | `0.5.23` (`297e54fd105e974cdf401e5b4d20253a22c16f90`), installed `--no-deps` |
+| SGLang | `1.0.1` (`48602b700b00aab999a28a1925c8012bec4c604a`), installed `--no-deps` |
 | Spyre system RPMs | bundle `main_snap_2026_11_11_09`, [`spyre-rpms.lock`](../spyre-rpms.lock) |
 | Python | 3.12 |
 
 The HF adapters extra tracks `main`. The resolved commit is in `uv.lock`.
-spyre-inference pins torch 2.14.1 and caps transformers below 5.17; SGLang 0.5.23
-pins transformers 5.19.0. This backend runs transformers 5.26.0 through the
-`[tool.uv] override-dependencies` in `pyproject.toml`, and SGLang is installed with
-`--no-deps` because its CUDA-side torch pins conflict with the CPU torch build.
+spyre-inference pins torch 2.14.1 and caps transformers below 5.17; SGLang 1.0.1
+pins torch 2.15.0, torchvision 0.29.2, transformers 5.19.0 and mistral_common>=1.13.
+This backend runs torch 2.14.1, torchvision 0.29.1, transformers 5.26.0 and HF
+adapters' mistral-common 1.11.7 through the `[tool.uv] override-dependencies` in
+`pyproject.toml`, and SGLang is installed with `--no-deps` because its CUDA-side
+pins conflict with the CPU torch build. The backend was ported from SGLang 0.5.23
+(`297e54f`) and no longer runs on it.
 `spyre-rpms.lock` is spyre-inference's generated lock for the same bundle, copied
 from the reference revision.
 

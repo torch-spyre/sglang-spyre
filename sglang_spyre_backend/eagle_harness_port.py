@@ -2312,7 +2312,8 @@ def stats_worker_cls():
                 f.write(json.dumps({"ms": round(ms, 2), "gdn_host_ms": round(gdn, 2), "gdn_calls": calls,
                                     "tokens": [int(n) for n in lens], "t": time.time()}) + "\n")
 
-        def forward_batch_generation(self, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None):
+        def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None, **kwargs):
+            # SGLang 1.0.1 dropped grammar_barrier; keywords keep any older harness signature working.
             path = os.environ.get(ROUND_LOG_ENV)
             if path and os.environ.get(PREFILL_SPLIT_ENV) == "1":
                 _install_prefill_gdn_timer()
@@ -2331,9 +2332,9 @@ def stats_worker_cls():
             t0 = time.perf_counter()
             if self._spyre_prof is not None:
                 with torch.profiler.record_function(f"eagle_round_{self._spyre_rounds}"):
-                    result = run_round(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+                    result = run_round(batch, on_publish=on_publish, pp_proxy_tensors=pp_proxy_tensors, **kwargs)
             else:
-                result = run_round(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+                result = run_round(batch, on_publish=on_publish, pp_proxy_tensors=pp_proxy_tensors, **kwargs)
             if decode:
                 self._spyre_rounds += 1
             elif path and os.environ.get(PREFILL_SPLIT_ENV) == "1" and not batch.forward_mode.is_idle():

@@ -11,12 +11,12 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    # The stack the Spyre pods run (sgl-venv, 2026-12): SGLang 0.5.23 on
-    # spyre-inference's torch 2.14.1 pin. SGLang pins transformers 5.19 and
-    # spyre-inference caps it <5.17; this backend runs transformers 5.26.0
-    # (override below). SGLang itself is installed --no-deps on the pods
-    # because of its CUDA-side torch pins.
-    "sglang==0.5.23",
+    # SGLang 1.0.1 on spyre-inference's torch 2.14.1 pin. SGLang 1.0.1 pins
+    # torch 2.15.0 (its CUDA 13.4 build) and transformers 5.19; spyre-inference
+    # caps transformers <5.17; this backend runs torch 2.14.1 and transformers
+    # 5.26.0 (overrides below). SGLang itself is installed --no-deps on the pods
+    # because of its CUDA-side pins.
+    "sglang==1.0.1",
     "torch==2.14.1",
     "torch-spyre",
     # Imported by SGLang at module load even though Spyre never dispatches it.
@@ -55,13 +55,18 @@ include = ["sglang_spyre_backend*", "sglang_oot_patches*"]
 prerelease = "allow"
 override-dependencies = [
     # HF adapters imports Qwen4MoeConfig at registry load time. Use its
-    # Transformers and kernels versions over SGLang 0.5.23's 5.19 / 0.14.
+    # Transformers and kernels versions over SGLang 1.0.1's 5.19 / 0.14.
     "transformers==5.26.0",
     "kernels>=0.19.1,<0.20",
     "tokenizers==0.23.3",
+    # SGLang 1.0.1 asks for mistral_common>=1.13; HF adapters pins 1.11.7,
+    # which has every symbol SGLang 1.0.1 imports (ReasoningEffort included).
+    "mistral-common==1.11.7",
     # Spyre does not use the audio path; its binary wheel is not available in
     # the runtime image.
     "torchaudio; sys_platform == 'never'",
+    # SGLang 1.0.1 pins torch 2.15.0 / torchvision 0.29.2; torch-spyre builds
+    # against 2.14.1.
     "torch==2.14.1",
     "torchvision==0.29.1",
 ]

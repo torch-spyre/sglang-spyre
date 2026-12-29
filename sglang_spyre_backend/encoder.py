@@ -878,12 +878,13 @@ class SpyreEncoder:
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import PrefillAdder, SchedulePolicy
+        from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+        from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 
         t = self._timing
         targets = [
             (Scheduler, "ingest_requests"), (Scheduler, "get_next_batch_to_run"),
-            (Scheduler, "get_new_batch_prefill"), (SchedulePolicy, "calc_priority"),
+            (Scheduler, "get_new_batch_prefill"), (SchedulePlanner, "calc_priority"),
             (PrefillAdder, "add_one_req"), (ScheduleBatch, "prepare_for_extend"),
             (ScheduleBatch, "filter_batch"), (Scheduler, "process_batch_result"),
             (ModelRunner, "forward"),

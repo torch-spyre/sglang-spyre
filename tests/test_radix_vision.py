@@ -21,7 +21,8 @@ pytest.importorskip("transformers")
 pytest.importorskip("sglang")
 from sglang.srt.managers import mm_schedule  # noqa: E402
 from sglang.srt.managers.mm_utils import embed_mm_inputs, pad_mm_tokens  # noqa: E402
-from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalInputs  # noqa: E402
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs  # noqa: E402
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
 
 PAGE = 128
 VOCAB, IMG_TOK, BREAK_TOK = 128, 7, 9
@@ -204,16 +205,22 @@ def test_pad_values_key_the_image_pixels(case):
 
 
 def test_llava_wrapper_flush_cache_reaches_the_inner_processor():
-    """POST /flush_cache calls mm_processor.clear_preprocess_cache(); SGLang's Llava wrapper (Ministral-3) has no
-    mm_preprocess_cache of its own, so the patch delegates to ``inner``."""
-    from sglang.srt.multimodal.processors import llava
+    """POST /flush_cache calls mm_processor.clear_preprocess_cache(). SGLang 0.5.x's Llava wrapper (Ministral-3)
+    had no mm_preprocess_cache of its own, so the patch delegated to ``inner``; SGLang 1.0.1's wrapper is a factory
+    whose ``__new__`` returns the inner processor (base ``__init__`` ran, cache owned), so the patch stands down."""
+    from sglang.srt.multimodal.processors import base_processor, llava
 
     from sglang_spyre_backend.vision.mistral3_mm import patch_llava_processor_cache
 
     patch_llava_processor_cache()
     patch_llava_processor_cache()  # idempotent
+    cls = llava.LlavaMultimodalProcessor
+    if "__new__" in vars(cls):
+        assert not getattr(cls, "_spyre_cache_patch", False)
+        assert cls.clear_preprocess_cache is base_processor.BaseMultimodalProcessor.clear_preprocess_cache
+        return
     calls = []
-    proc = object.__new__(llava.LlavaMultimodalProcessor)
+    proc = object.__new__(cls)
     proc.inner = types.SimpleNamespace(clear_preprocess_cache=lambda: calls.append(1))
     proc.clear_preprocess_cache()
     assert calls == [1]

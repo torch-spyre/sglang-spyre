@@ -18,7 +18,7 @@ float64, then the chosen block cumulated in float64), so the result is a draw fr
 not be normalised, zero-probability tokens are never chosen), like ``torch.multinomial`` but ~0.25 ms. It draws
 its uniforms from the same global generator, so TP ranks (which hold identical logits after the LM-head
 all-gather and share SGLang's seed) still pick identical tokens without a token sync. Seeded requests
-(``sampling_seed``) and non-CPU tensors keep SGLang's own path.
+(``sampling_seeds``) and non-CPU tensors keep SGLang's own path.
 """
 
 from __future__ import annotations
@@ -59,9 +59,10 @@ def install() -> bool:
         return True
     original = current
 
-    def sampling_from_probs_torch(probs, sampling_seed=None, positions=None):
-        if sampling_seed is not None or probs.device.type != "cpu" or probs.dim() != 2:
-            return original(probs, sampling_seed=sampling_seed, positions=positions)
+    # SGLang 1.0.1 renamed the seed argument sampling_seed -> sampling_seeds (per-row seeds, None = unseeded).
+    def sampling_from_probs_torch(probs, sampling_seeds=None, positions=None):
+        if sampling_seeds is not None or probs.device.type != "cpu" or probs.dim() != 2:
+            return original(probs, sampling_seeds=sampling_seeds, positions=positions)
         return inverse_cdf_sample(probs)
 
     sampling_from_probs_torch._spyre_host_sampling = True

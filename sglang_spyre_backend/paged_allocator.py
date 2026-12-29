@@ -63,7 +63,11 @@ class SpyrePagedAllocator(PagedTokenToKVPoolAllocator):
         self.free_pages = self.free_pages[num_new_pages:]
         return out
 
-    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc):
+    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc, req_to_token_write=None, swa=None):
+        # SGLang 1.0.1's fused req_to_token write and SWA pairing are offered only to the exact in-tree class
+        # (supports_fused_decode_write is False for a subclass), so a caller never passes them here.
+        if req_to_token_write is not None or swa is not None:
+            raise NotImplementedError("SpyrePagedAllocator: fused req_to_token write / SWA allocation")
         ps = self.page_size
         bs = len(seq_lens)
         # A token at position seq_len - 1 opens a page iff it is a page's first.

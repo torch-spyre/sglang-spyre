@@ -242,7 +242,7 @@ class TransformersMultiModalForCausalLM(
             and tower is not None
             and not hasattr(tower, "vision_model")
         ):
-            from sglang.srt.models.utils import WeightsMapper
+            from sglang.srt.model_loader.auto_loader import WeightsMapper
 
             self.weight_mapper = self.weight_mapper | WeightsMapper(
                 orig_to_new_prefix={

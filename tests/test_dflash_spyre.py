@@ -174,7 +174,7 @@ class Reference:
             self.model = DFlash2DraftModel(cfg).float()
             self.model.load_weights(list(sd.items()))
             self.model.set_block_size(block)
-            self.model.lm_head = SimpleNamespace(weight=lm_head, org_vocab_size=lm_head.shape[0],
+            self.model.lm_head = SimpleNamespace(weight=lm_head, org_vocab_size=lm_head.shape[0], tp_size=1,
                                                  quant_method=None)
         self.attns = []
         for layer in self.model.layers:
@@ -194,9 +194,8 @@ class Reference:
 
         feats = torch.cat([f for f, _ in self.ctx[req]])
         pos = torch.cat([p for _, p in self.ctx[req]])
-        # flashinfer's top-k is CUDA-only; sglang's own fallback (torch.topk) is the host path.
-        with sglang_rank(), torch._dynamo.config.patch(disable=True), \
-                patch("sglang.srt.models.dflash._flashinfer_top_k", None):
+        # flashinfer's top-k is CUDA-only; SGLang 1.0.1's radix_topk takes torch.topk for a host tensor itself.
+        with sglang_rank(), torch._dynamo.config.patch(disable=True):
             ctx_hidden = self.model.project_target_hidden(feats)
             for layer, stub in zip(self.model.layers, self.attns):
                 a = layer.self_attn
@@ -211,7 +210,8 @@ class Reference:
             out = self.model(ids, positions, fb, input_embeds=self.embed[ids])
             hidden = out.hidden_states.view(1, B, -1)
             pred = hidden[:, 1:]
-            cand, scores = _selector_lattice(self.model, pred, torch.tensor([anchor]))
+            # SGLang 1.0.1: the lattice takes the whole block and drops the anchor row itself (_draft_rows).
+            cand, scores = _selector_lattice(self.model, hidden, torch.tensor([anchor]))
             sel = self.model.candidate_selector
             tokens, _ = sel.sample_path(candidate_ids=cand, scores=scores, uniforms=torch.rand(1, B - 1),
                                         temperatures=torch.ones(1), greedy_mask=torch.ones(1, dtype=torch.bool))
@@ -290,7 +290,7 @@ def test_rounds_match_sglang_dflash2(prompts, block, window):
     ref = Reference(cfg_hf, sd, embed, lm_head, block)
     log = _run_rounds(drafter, prompts, rounds=4, ref=ref)
     from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
-    from sglang.srt.speculative.dflash_worker_v2 import _commit_accept
+    from sglang.srt.speculative.dflash_utils import block_accept_tokens as _commit_accept  # 1.0.1 name
 
     for r, rec in enumerate(log):
         for w, want in enumerate(rec["ref"]):

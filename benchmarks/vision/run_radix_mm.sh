@@ -21,7 +21,7 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0 SGLANG_SPYRE_VISION=1 PYTHONPATH=$SRC:$PY
 export TMPDIR=/tmp/rv$$; mkdir -p $TMPDIR
 unset SPYRE_KERNEL_CACHE SPYRE_GUARD_SKIP
 case $RADIX in on) RFLAG="";; off) RFLAG="--disable-radix-cache";; *) echo "on|off"; exit 2;; esac
-SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 8192 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 $RFLAG --enable-cache-report --disable-cuda-graph --host 127.0.0.1 --port $PORT --log-level info --skip-server-warmup ${EXTRA_SERVER---enable-mixed-chunk}"
+SERVER="$SGLPY $HERE/launch_sglang_spyre.py --model-path $M --device cpu --attention-backend spyre_paged --dtype float16 --page-size 128 --context-length 8192 --tp-size $TP --max-running-requests 4 --max-total-tokens 65536 --chunked-prefill-size 512 $RFLAG --enable-cache-report --disable-decode-cuda-graph --disable-prefill-cuda-graph --host 127.0.0.1 --port $PORT --log-level info --skip-server-warmup ${EXTRA_SERVER---enable-mixed-chunk}"
 want=$(for c in ${CARDS//,/ }; do v=AIU_WORLD_RANK_$c; echo ${!v}; done | sort -u | tr '\n' ' ')
 sysfs() { for c in 0 1 2 3; do v=AIU_WORLD_RANK_$c; echo -n "${!v}=$(cat /sys/bus/pci/devices/${!v}/enable) "; done; echo; }
 quiet_wait() { while [ -e /home/galbloch/sgl-tp/QUIET_PF3 ] || [ -e /home/galbloch/sgl-tp/QUIET_PF2 ]; do sleep 60; done; }  # pf, pf2, pf3 share a node

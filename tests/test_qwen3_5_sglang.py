@@ -217,7 +217,7 @@ def _make_pool(cfg, *, size=4, draft_tokens=None, topk=1):
         size=size,
         mamba_size=size,
         mamba_spec_state_size=size,
-        max_context_len=256,
+        row_width=256,  # SGLang 1.0.1 name of max_context_len
         device="cpu",
         enable_memory_saver=False,
         cache_params=params,
@@ -231,13 +231,40 @@ def _make_pool(cfg, *, size=4, draft_tokens=None, topk=1):
     )
 
 
+def _layer_cache(pool, layer_id):
+    """SGLang 1.0.1 dropped ``HybridReqToTokenPool.mamba2_layer_cache``; the state pool slices by the
+    layer's index in the state layer map."""
+    return pool.mamba_pool.mamba2_layer_cache(pool.state.layer_map[layer_id])
+
+
+def _state_router(pool):
+    """The KV pool's layer router with the state layers bound, as SGLang's KV cache configurator binds them
+    (``StateStorage.bind_routes``); the GDN layers are the only routed layers here."""
+    from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+
+    router = PlainPoolRouter(SimpleNamespace(layer_transfer_counter=None, start_layer=0), "full")
+    pool.state.bind_routes(router)
+    return router
+
+
+def _runner_ids():
+    """``ModelRunner.runner_ids`` of a static (non-unified) pool: every id space is the identity."""
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, state_id_space
+
+    return SimpleNamespace(
+        state_ids=lambda sub_pool: state_id_space({}, sub_pool),
+        request_ids=lambda: IdSpace(key=("request", None)),
+    )
+
+
 def _make_backend(pool, server):
     runner = SimpleNamespace(
         server_args=server,
         device="cpu",
         is_draft_worker=False,
         req_to_token_pool=pool,
-        token_to_kv_pool=None,
+        token_to_kv_pool=SimpleNamespace(layer_router=_state_router(pool)),
+        runner_ids=_runner_ids(),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(mamba_chunk_size=64)),
     )
     return gdn_backend.SpyreGDNAttnBackend(runner)
@@ -380,7 +407,7 @@ def test_gdn_layer_tp1_matches_hf(len0, len1, split0):
             for mode, reqs, pad in _schedule(len0, len1, split0, steps)
         ]
         outs = _run_schedule(module, backend, pool, sched, {1: hs[0], 2: hs[1]})
-        cache = pool.mamba2_layer_cache(0)
+        cache = _layer_cache(pool, 0)
         for row, slot, ref in ((1, 3, ref0), (2, 1, ref1)):
             _close(outs[row], ref[0])
             _close(cache.conv[0][slot].float(), ref[1])
@@ -408,7 +435,7 @@ def test_gdn_layer_tp_partials_sum_to_hf(tp):
             outs = _run_schedule(module, backend, pool, _schedule(len0, len1, split0, steps), hs)
             for r, y in outs.items():
                 total[r] = total.get(r, 0) + y  # the layer boundary's all-reduce
-            ssm_parts.append(pool.mamba2_layer_cache(0).temporal[1].clone())
+            ssm_parts.append(_layer_cache(pool, 0).temporal[1].clone())
     _close(total[0], ref0[0])
     _close(total[1], ref1[0])
     _close(torch.cat(ssm_parts, dim=0), ref0[2])
@@ -424,7 +451,7 @@ def _hybrid(backend, full_layers=()):
 
     class _NoFullAttn:
         token_to_kv_pool = None
-        kv_index_translator = None
+        runner_ids = None  # SGLang 1.0.1's kv_index_translator
         needs_cpu_seq_lens = False
         use_captured_forward_metadata_for_breakable_cuda_graph = False
         req_to_token_pool = backend.req_to_token_pool
@@ -447,7 +474,7 @@ def test_verify_then_commit_accept_two_equals_sequential_decode():
         mapping[torch.tensor([0, 1])] = torch.tensor([2, 3]).to(mapping.dtype)  # A: slot 2, B: slot 3
         backend = _make_backend(pool, server)
         hybrid = _hybrid(backend)
-        cache = pool.mamba2_layer_cache(0)
+        cache = _layer_cache(pool, 0)
         with torch.no_grad():
             # Same prompt into both requests.
             fb = _batch(ForwardMode.EXTEND, [0, 1], lens=[prefill, prefill], prefix=[0, 0])
@@ -630,7 +657,7 @@ class _HostFullAttnBackend:
 
     needs_cpu_seq_lens = False
     use_captured_forward_metadata_for_breakable_cuda_graph = False
-    kv_index_translator = None
+    runner_ids = None  # SGLang 1.0.1's kv_index_translator
     token_to_kv_pool = None
 
     def __init__(self, req_to_token_pool):
@@ -841,7 +868,7 @@ def test_gdn_device_mode_matches_host_mode(tp, monkeypatch):
                     assert backend.dev_states.downloads == 0 and not backend.dev_states.pending
                     assert backend.dev_states.tree_verifies == 1
                     backend._flush_slots([2])
-                cache = pool.mamba2_layer_cache(0)
+                cache = _layer_cache(pool, 0)
                 states.append((cache.conv[0][2].clone(), cache.temporal[2].clone()))
                 total = total + y
         results[mode] = (total, states)
@@ -870,7 +897,7 @@ def test_tree_verify_follows_parents_and_commits_accepted_path():
         backend = _make_backend(pool, server)
         backend.topk = 2  # as published by --speculative-eagle-topk 2
         hybrid = _hybrid(backend)
-        cache = pool.mamba2_layer_cache(0)
+        cache = _layer_cache(pool, 0)
         inter = pool.mamba_pool.mamba_cache
         with torch.no_grad():
             rows = list(range(5))
@@ -957,7 +984,7 @@ def test_tree_verify_device_mode_matches_host_mode(tp, accept, monkeypatch):
                     assert ds is not None and not ds.pending and ds.downloads == 0
                     assert ds.tree_verifies == 1  # the verify ran on the device path
                     backend._flush_slots([2])
-                cache = pool.mamba2_layer_cache(0)
+                cache = _layer_cache(pool, 0)
                 states.append((cache.conv[0][2].clone(), cache.temporal[2].clone()))
                 total = total + torch.cat(outs)
         results[mode] = (total, states)

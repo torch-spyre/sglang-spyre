@@ -19,8 +19,10 @@ owns the KV cache. ``_create_buffers`` allocates every layer's K and V as ``[num
 head_dim]`` head-major card pages (the layer's own geometry, so Gemma-4's two layer shapes are kept), where
 ``num_pages = (size + page_size) / page_size`` (page 0 is the padding page), and nothing on the host: no K/V rows,
 no uint64 pointer tables. The spyre_paged backend reads and writes these pages; SGLang's own token-row KV access
-(``set_kv_buffer``, CPU offload, PD transfer) raises instead of touching them. Otherwise the pool keeps the base
-class's buffers and the backend allocates its own pages, as before.
+(``set_kv_buffer``, CPU offload, PD transfer) raises instead of touching them, and so do its KV buffer descriptors
+(HiCache and host KV pools). A request retracted under memory pressure frees its pages and is prefilled again
+(SGLang's retraction outside PD decode); only PD decode backs KV up to the host, and it is refused. Otherwise the
+pool keeps the base class's buffers and the backend allocates its own pages, as before.
 """
 
 import logging
@@ -32,6 +34,8 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang_spyre_backend import card_kv, kv_on_card
 
 logger = logging.getLogger(__name__)
+
+_DESCRIPTORS = "SGLang's KV buffer descriptors (HiCache, host KV pool, PD transfer)"
 
 # Slots per KV move (a multiple of it): the widest tree accept at batch size 1 moves depth + 1 <= 16 tokens.
 MOVE_WIDTH = 16
@@ -50,6 +54,19 @@ def pad_move(tgt_loc: torch.Tensor, src_loc: torch.Tensor, width: int = MOVE_WID
         dst = torch.nn.functional.pad(dst, (0, pad))
         src = torch.nn.functional.pad(src, (0, pad))
     return src, dst
+
+
+class CardPagesBufferInfo:
+    """What the card pages can say of SGLang's ``MHABufferInfo``: no KV scales (``scales is None``). Any other
+    field raises ``error``: card pages have no NHD/HND layout or pointer tables for SGLang's copy kernels."""
+
+    scales = None
+
+    def __init__(self, error: Exception):
+        self._error = error
+
+    def __getattr__(self, name):
+        raise self._error
 
 
 class SpyreMHATokenToKVPool(MHATokenToKVPool):
@@ -169,6 +186,28 @@ class SpyreMHATokenToKVPool(MHATokenToKVPool):
             raise self._refuse("PD KV transfer")
         return super().get_contiguous_buf_infos()
 
+    # SGLang's KV buffer descriptors (HiCache / host pools, hisparse, PD staging, 1.0's decode-retraction backup
+    # resolution) describe K/V as NHD/HND token rows for its CUDA copy kernels. Card pages have no such layout,
+    # and no descriptor is given out: a reader that needs one fails here rather than copying card memory.
+
+    def get_device_pool_infos(self):
+        if self.owns_card_pages:
+            raise self._refuse(_DESCRIPTORS)
+        return super().get_device_pool_infos()
+
+    def _mha_buffers(self):
+        if self.owns_card_pages:
+            raise self._refuse(_DESCRIPTORS)
+        return super()._mha_buffers()
+
+    def _mha_buffer_info(self):
+        # SGLang 1.0 resolves the decode-retraction backup at scheduler start from ``.scales`` alone
+        # (kv_cache_builder.resolve_decode_retraction_backup -> static_kv_storage.has_per_token_kv_scales).
+        # Card pages hold no KV scales, so that answer is exact; every other field refuses.
+        if self.owns_card_pages:
+            return CardPagesBufferInfo(self._refuse(_DESCRIPTORS))
+        return super()._mha_buffer_info()
+
     def _init_kv_copy_and_warmup(self):
         # sglang's tiled KV copy (and its warmup launch at construction) is a Triton kernel; a Spyre move goes
         # through move_kv_cache below, or torch indexing without a backend.
@@ -187,4 +226,4 @@ class SpyreMHATokenToKVPool(MHATokenToKVPool):
         backend.move_kv(src, dst)
 
 
-__all__ = ["MOVE_WIDTH", "SpyreMHATokenToKVPool", "pad_move"]
+__all__ = ["MOVE_WIDTH", "CardPagesBufferInfo", "SpyreMHATokenToKVPool", "pad_move"]

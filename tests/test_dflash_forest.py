@@ -42,13 +42,15 @@ torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))  # quiet pod:
 def _pin_numa():
     """Pinned to hyperthread siblings (pf2 cores 136,137 at nice 19), sglang's physical-core NUMA probe finds no node
     (its rank check asserts, its memory probe divides by zero): report one node holding the pinned cores."""
-    import sglang.srt.utils.common as sgl_common
+    import sglang.srt.utils as sgl_utils
     from sglang.srt.utils import numa_utils
 
-    if sgl_common.get_cpu_ids_by_node():
+    if sgl_utils.get_cpu_ids_by_node():
         return
     cores = ",".join(str(c) for c in sorted(os.sched_getaffinity(0)))
-    sgl_common.get_cpu_ids_by_node = numa_utils.get_cpu_ids_by_node = lambda: [cores]
+    # SGLang 1.0.1 defines it in utils.device (0.5.23: utils.common); patch the defining module and its importers.
+    owner = sys.modules[sgl_utils.get_cpu_ids_by_node.__module__]
+    owner.get_cpu_ids_by_node = sgl_utils.get_cpu_ids_by_node = numa_utils.get_cpu_ids_by_node = lambda: [cores]
 
 
 _pin_numa()

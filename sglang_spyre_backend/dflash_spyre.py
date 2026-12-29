@@ -94,6 +94,8 @@ class DFlash2Config:
         ids = d.resolve_target_layer_ids(target_num_layers=n_target, draft_num_layers=int(get("num_hidden_layers")))
         if d.mask_token_id is None:
             raise ValueError("DFlash2 on Spyre needs dflash_config.mask_token_id")
+        if getattr(d, "shift_label", None):  # SGLang 1.0.1: row i drafts token i + 1 (GigaChat-4 style)
+            raise NotImplementedError("DFlash2 on Spyre drafts from the rows after the anchor; shift_label is not supported")
         return cls(
             hidden=hidden,
             heads=heads,
