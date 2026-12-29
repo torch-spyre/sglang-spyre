@@ -208,9 +208,9 @@ if __name__ in ("__main__", "__mp_main__"):
     configure_process()
 
 if __name__ == "__mp_main__":
-    from sglang.srt.managers.scheduler import Scheduler
+    from sglang_spyre_backend.scheduler_rpc import register_scheduler_rpc
 
-    Scheduler.check_adapter_forward = check_adapter_forward
+    register_scheduler_rpc("check_adapter_forward", check_adapter_forward)
 
 if __name__ == "__main__":
     main()
